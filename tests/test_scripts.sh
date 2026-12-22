@@ -63,18 +63,13 @@ out=$(bash "$SCRIPTS/discover.sh" "$drepo")
 assert_json "$out" "emits valid JSON"
 assert_in "$out" '"status":"MISS","reason":"no-cache"' "fresh repo → MISS(no-cache)"
 assert_in "$out" '"test":"jest"' "toolchain probed through (never cached)"
-key=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cacheKey"])')
-key2=$(bash "$SCRIPTS/discover.sh" "$drepo" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cacheKey"])')
-assert_eq "$key2" "$key" "cacheKey stable across runs"
-mkdir -p "$drepo/.claude/cache"
-printf '{"schemaVersion":2,"cacheKey":"%s","rules":{"global":"never use eval"},"ruleSources":["CLAUDE.md"]}' "$key" \
-  > "$drepo/.claude/cache/review-all-profile.json"
+printf 'never use eval' | python3 "$SCRIPTS/rules-cache.py" write --root "$drepo" --source CLAUDE.md >/dev/null
 out=$(bash "$SCRIPTS/discover.sh" "$drepo")
 assert_in "$out" '"status":"HIT"' "valid seeded cache → HIT"
 assert_in "$out" 'never use eval' "HIT embeds cachedProfile rules"
 echo extra >> "$drepo/CLAUDE.md"
 out=$(bash "$SCRIPTS/discover.sh" "$drepo")
-assert_in "$out" '"reason":"key-mismatch"' "CLAUDE.md edit → MISS(key-mismatch)"
+assert_in "$out" '"reason":"source-changed"' "CLAUDE.md edit → MISS(source-changed)"
 ( cd "$drepo" && git checkout -q CLAUDE.md )
 printf '{"claudeMdHash":"abc","toolchain":{"test":"mvn test"}}' > "$drepo/.claude/cache/review-all-profile.json"
 out=$(bash "$SCRIPTS/discover.sh" "$drepo")
@@ -82,17 +77,48 @@ assert_in "$out" '"reason":"schema"' "legacy claudeMdHash file → MISS(schema)"
 printf '{broken' > "$drepo/.claude/cache/review-all-profile.json"
 out=$(bash "$SCRIPTS/discover.sh" "$drepo")
 assert_in "$out" '"reason":"unreadable"' "corrupt JSON → MISS(unreadable)"
-printf '{"schemaVersion":2,"cacheKey":"%s","rules":{"global":"x"}}' "$key" \
-  > "$drepo/.claude/cache/review-all-profile.json"
+printf 'x' | python3 "$SCRIPTS/rules-cache.py" write --root "$drepo" --source CLAUDE.md >/dev/null
 if touch -d '8 days ago' "$drepo/.claude/cache/review-all-profile.json" 2>/dev/null; then
   out=$(bash "$SCRIPTS/discover.sh" "$drepo")
   assert_in "$out" '"reason":"expired"' "8-day-old cache → MISS(expired)"
 else
   ok "touch -d unsupported — expired test skipped"
 fi
+printf 'x' | python3 "$SCRIPTS/rules-cache.py" write --root "$drepo" --source CLAUDE.md >/dev/null
 echo local-rule > "$drepo/CLAUDE.local.md"
-key3=$(bash "$SCRIPTS/discover.sh" "$drepo" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cacheKey"])')
-[[ "$key3" != "$key" ]] && ok "untracked CLAUDE.local.md changes cacheKey" || no "untracked CLAUDE.local.md changes cacheKey"
+out=$(bash "$SCRIPTS/discover.sh" "$drepo")
+assert_in "$out" '"reason":"source-changed"' "untracked CLAUDE.local.md appears → MISS(source-changed)"
+
+echo "discover.sh (workspace, roots, no python3)"
+mono=$(cd "$(mktemp -d)" && pwd -P)
+( cd "$mono" && git init -q && git config user.email t@t && git config user.name t \
+    && printf '<project/>\n' > pom.xml && mkdir -p apps/web/src \
+    && printf '{"scripts":{"test":"vitest","lint":"eslint ."}}\n' > apps/web/package.json \
+    && echo x > apps/web/src/a.ts && git add -A && git commit -qm init \
+    && git worktree add -q "$mono-wt" -b wt ) >/dev/null 2>&1
+out=$(bash "$SCRIPTS/discover.sh" "$mono/apps/web/src")
+assert_json "$out" "emits valid JSON from a subdirectory"
+assert_in "$out" '"workspace":"apps/web","toolchain":{"ecosystem":"js"' "from the web app → its own toolchain"
+assert_in "$out" '"lint":"eslint ."' "from the web app → its lint command"
+assert_in "$out" "\"repoRoot\":\"$mono\"" "repoRoot is the toplevel, not the subdirectory"
+out=$(bash "$SCRIPTS/discover.sh" "$mono")
+assert_in "$out" '"workspace":".","toolchain":{"ecosystem":"java"' "from the root → the root toolchain"
+out=$(bash "$SCRIPTS/discover.sh" "$mono-wt")
+assert_in "$out" "\"repoRoot\":\"$mono-wt\",\"stateRoot\":\"$mono\"" "linked worktree → state in the main checkout"
+sub=$(cd "$(mktemp -d)" && pwd -P)
+( cd "$sub" && git init -q && git config user.email t@t && git config user.name t \
+    && git -c protocol.file.allow=always submodule add -q "$mono" lib ) >/dev/null 2>&1
+out=$(bash "$SCRIPTS/discover.sh" "$sub/lib")
+assert_in "$out" "\"stateRoot\":\"$sub/lib\"" "submodule → state stays in the submodule"
+nopy=$(mktemp -d)
+for tool in bash git jq sed grep awk sort uniq head find cat dirname mktemp tr cut; do
+  path=$(command -v "$tool") && ln -s "$path" "$nopy/$tool"
+done
+out=$(PATH="$nopy" bash "$SCRIPTS/discover.sh" "$mono/apps/web")
+assert_json "$out" "without python3: still valid JSON"
+assert_in "$out" '"workspace":".","toolchain":{"ecosystem":"java"' "without python3: root toolchain"
+assert_in "$out" '"reason":"no-cache"},"cachedProfile":null' "without python3: cache MISS"
+rm -rf "$mono" "$mono-wt" "$sub" "$nopy"
 
 echo "run-evals-headless.sh (REVIEW_ALL_EVAL_KEEP_DIR parity, stubbed claude)"
 stub=$(mktemp -d "${TMPDIR:-/tmp}/review-all-stub.XXXXXX")

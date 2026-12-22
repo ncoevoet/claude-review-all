@@ -57,6 +57,10 @@ echo "== language rule pack gate =="
 bash "$HERE/check-rule-packs.sh" || rc=1
 
 echo
+echo "== run scripts gate =="
+bash "$HERE/check-run-scripts.sh" || rc=1
+
+echo
 echo "== severity tally gate =="
 bash "$HERE/check-severity-tally.sh" || rc=1
 

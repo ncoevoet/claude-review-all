@@ -127,7 +127,7 @@ A deliberate, **confirmed** exception to the "never create new files as part of 
 3. Glob the computed path to check existence (append vs create). Read it + 1–2 sibling tests for style, and pass them to the generator as exemplars.
 4. Spawn a generator agent (`subagent_type: general-purpose`, `model: sonnet`, `effort: high`; read-only inputs; returns test code as text — does NOT write).
 5. **SHOW the proposed path + full test code, then CONFIRM before any Write** (`AskUserQuestion`: `Write to <path>` / `Append to existing <path>` / `Show only` / `Cancel`). Only an explicit write choice triggers `Write` (append case: Read-then-Edit — Read-before-Edit still applies).
-6. Optionally run the SCOPED test command (`<test_cmd> <path>` via `timeout`) if `toolchain.commands.test` exists.
+6. Optionally run the SCOPED test command (`<test_cmd> <path>` via `timeout`) from the workspace owning the file, if its `toolchain.test` is not empty.
 7. If tests FAIL: show the failure and STOP — do NOT auto-fix the test or the source (consistent with never-auto-rollback; the user decides).
 8. Return to the caller.
 

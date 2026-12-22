@@ -22,9 +22,8 @@ empty-diff edge case).
 Optional fixture.seed_profile_cache pre-seeds .claude/cache/review-all-profile.json
 AFTER the final staging step (untracked -> invisible to the reviewed diff):
   - {"raw": {...}}      — write the object verbatim (poisoned/legacy cache cases)
-  - {"rules": "...", "ruleSources": [...]?} — write a VALID v2 profile whose
-    cacheKey/schemaVersion come from running the sibling discover.sh in the
-    materialized repo, so there is exactly one hash implementation.
+  - {"rules": "...", "ruleSources": [...]?} — write a VALID profile through the
+    sibling rules-cache.py, so there is exactly one writer of the format.
 
 Optional fixture.seed_state_file pre-seeds .claude/review-all/state.json, also
 AFTER staging (untracked -> invisible to the reviewed diff):
@@ -64,18 +63,9 @@ def seed_profile_cache(repo, seed):
             json.dump(seed["raw"], f)
         return
     here = os.path.dirname(os.path.abspath(__file__))
-    out = subprocess.run(["bash", os.path.join(here, "discover.sh"), repo],
-                         check=True, capture_output=True, text=True)
-    disc = json.loads(out.stdout)
-    profile = {
-        "schemaVersion": disc["schemaVersion"],
-        "cacheKey": disc["cacheKey"],
-        "createdAt": "seeded-by-materialize",
-        "rules": {"global": seed.get("rules", "")},
-        "ruleSources": seed.get("ruleSources", ["CLAUDE.md"]),
-    }
-    with open(target, "w") as f:
-        json.dump(profile, f)
+    sources = [arg for source in seed.get("ruleSources", ["CLAUDE.md"]) for arg in ("--source", source)]
+    subprocess.run([sys.executable, os.path.join(here, "rules-cache.py"), "write", "--root", repo, *sources],
+                   input=seed.get("rules", ""), check=True, stdout=subprocess.DEVNULL, text=True)
 
 
 def current_verifier_version():

@@ -123,7 +123,9 @@ The Summary's **Files Changed** line breaks the diff down by `git` change type (
 | Tests | … | `<cmd>` · exit `<code>` · `<HH:MM:SS>` | … |
 | Spec Existence | ✅ PASS / ❌ MISSING(N) | — | … |
 | Dependencies | ➖ N/A / 📦 CHANGED(+X, -Y, Z bumped) | — | … |
-| Profile cache | ♻️ HIT / 🔄 MISS(reason) | — | rules cache from Phase 0 — reason ∈ no-cache, key-mismatch, schema, expired, unreadable |
+| Profile cache | ♻️ HIT / 🔄 MISS(reason) | — | rules cache from Phase 0 — reason ∈ no-cache, unreadable, schema, source-changed, expired |
+
+When the changed files span several workspaces, print one row per gate and workspace (`Typecheck [apps/web]`) and one `Gates [<path>]` row reading `⏭ SKIP(workspace cap)` for each workspace that got no gates.
 
 The **Provenance** column is mandatory for the three runnable gates and must show a command executed in this run (SKILL.md Phase 1 → *Record Results*). A gate with no provenance may not be rendered `PASS` — print `⏭ SKIP(not-run-this-session)`. This column is what lets the reader distinguish a build that happened from one that was assumed.
 

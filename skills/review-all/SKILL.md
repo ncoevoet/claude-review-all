@@ -63,15 +63,16 @@ Execute the bundled script.
 bash scripts/discover.sh
 ```
 
-It composes `preflight.sh` (tool availability), `detect-toolchain.sh` (steps 0.3 + 0.4), `test-pattern-probe.sh` (step 0.6), probes `.codegraph/`, and checks the rules cache — do NOT run those scripts separately. It exits non-zero only when `git` (the only hard requirement) is missing → abort with explicit error. Parse its single JSON output into the Project Profile:
+Run it from the directory the review was invoked in. It composes `preflight.sh` (tool availability), `detect-toolchain.sh` (steps 0.3 + 0.4), `test-pattern-probe.sh` (step 0.6), probes `.codegraph/`, and checks the rules cache — do NOT run those scripts separately. It exits non-zero only when `git` (the only hard requirement) is missing → abort with explicit error. Parse its single JSON output into the Project Profile:
 
 | Field | Goes to | Meaning |
 |-------|---------|---------|
 | `available` | `toolchain.available` | per-binary availability map — see table below |
-| `toolchain` | `toolchain.ecosystem`/`framework`/`commands` | discovered gate commands; empty string = "not found — gate self-skips" |
+| `repoRoot` / `stateRoot` | — | the checkout under review / the checkout holding the finding history (the main one when reviewing from a linked worktree) |
+| `workspace` / `toolchain` | `toolchain.ecosystem`/`framework`/`test`/`lint`/`typecheck`/`build` | gate commands of the workspace owning the invocation directory — a first guess, Step 0.8 resolves the workspaces of the changed files; empty string = "not found — gate self-skips" |
 | `testPattern` | `toolchain.testPattern` | test location/suffix/framework — feeds the Spec Existence Check |
 | `codegraphIndex` | — | gates Step 0.7: `false` → skip the ToolSearch probe entirely |
-| `cacheKey` / `cache` / `cachedProfile` | Step 0.2 | rules-cache verdict (`HIT`/`MISS(reason)`) and the cached rules when HIT |
+| `cacheFile` / `cache` / `cachedProfile` | Step 0.2 | rules-cache verdict (`HIT`/`MISS(reason)`) and the cached rules when HIT |
 
 | Tool | Required? | If missing |
 |------|-----------|------------|
@@ -83,7 +84,7 @@ It composes `preflight.sh` (tool availability), `detect-toolchain.sh` (steps 0.3
 | `jq`   | optional | parse JSON inline via Read instead |
 | `curl` | optional | Phase 1.5 runtime probe is skipped |
 | `rsync` | optional | only the manual installer (`make install`) uses it — the review flow never requires it |
-| `python3` | optional | `dedupe.py` / `state-sweep.py` / `export-findings.py` / `gate-verdict.py` need it. If missing → dedupe + state sweep degrade to LLM-side grouping, the Export action is unavailable, and gate mode must fail with an explicit message (its verdict JSON comes from `gate-verdict.py`). Rules cache degrades to MISS when `jq` is also missing. |
+| `python3` | optional | `dedupe.py` / `state-sweep.py` / `export-findings.py` / `gate-verdict.py` need it. If missing → dedupe + state sweep degrade to LLM-side grouping, the Export action is unavailable, and gate mode must fail with an explicit message (its verdict JSON comes from `gate-verdict.py`). The rules cache always MISSes, and gates use the root toolchain instead of the changed files' workspaces. |
 
 Downstream phases MUST consult `toolchain.available` before invoking a tool. Never assume.
 
@@ -179,22 +180,10 @@ All keys optional — use defaults if missing. The authoritative per-key table, 
 
 **Rules cache** (verdict already computed by `discover.sh` in Step 0.0):
 
-- `cache.status == "HIT"` → take the extracted global rules from `cachedProfile.rules.global` and skip the GLOBAL half of Step 0.5. On HIT do NOT re-read root CLAUDE.md or any file listed in `cachedProfile.ruleSources`. Module-level CLAUDE.md files in changed-file directories are still read fresh (Step 0.5 — diff-scoped, never cached).
+- `cache.status == "HIT"` → take the extracted global rules from `cachedProfile.rules.global` and skip the GLOBAL half of Step 0.5. On HIT do NOT re-read root CLAUDE.md or any file listed in `cachedProfile.sources`. Module-level CLAUDE.md files in changed-file directories are still read fresh (Step 0.5 — diff-scoped, never cached).
 - `cache.status == "MISS"` → run Step 0.5 in full, then write the cache at the end of Phase 0 (see Step 0.9).
 
-Cached profile schema v2 — `.claude/cache/review-all-profile.json`:
-
-```json
-{
-  "schemaVersion": 2,
-  "cacheKey": "<copied verbatim from discover.sh output>",
-  "createdAt": "<ISO timestamp>",
-  "rules": { "global": "<extracted global rules text>" },
-  "ruleSources": ["CLAUDE.md", "docs/conventions.md"]
-}
-```
-
-The cache stores LLM-extracted rules text ONLY — never toolchain commands, test patterns, or tool availability. Those are re-probed fresh by `discover.sh` on every run, so they can never be served stale (a `package.json`/`pom.xml` change takes effect immediately, cache or no cache). The key covers every repo CLAUDE.md plus root `CLAUDE.local.md` as a manifest of per-file content hashes (content, not mtimes — `git checkout` does not bump mtimes); `~/.claude/CLAUDE.md` is user memory, not project conventions — excluded from both key and extraction. HIT additionally requires `schemaVersion == 2` and cache-file age ≤ 7 days (backstop for staleness the key cannot see, e.g. an edited guide referenced from CLAUDE.md). Legacy `claudeMdHash`-era cache files fail the schema check → MISS.
+The entry (schema v3, `cacheFile`) holds the LLM-extracted rules text and a hash of every file it was extracted from — never toolchain commands, test patterns or tool availability, which `discover.sh` re-probes on every run. It stays valid until one of those files changes, a root `CLAUDE.md` / `CLAUDE.local.md` appears, or 7 days pass; an edit to a module's `CLAUDE.md` does not touch it. `~/.claude/CLAUDE.md` is user memory, not project conventions — never extract it, never list it as a source.
 
 ### Step 0.3 + 0.4 — Detect Language, Framework, and Toolchain
 
@@ -204,7 +193,7 @@ Folded into Step 0.0 — `discover.sh` already ran `detect-toolchain.sh`; do NOT
 
 Two halves with different cache behavior:
 
-**Global rules** (cached — skipped on cache HIT, see Step 0.2): read root `CLAUDE.md` and files it references (guides, patterns). Extract: naming conventions, architectural constraints, "NEVER do X" / "ALWAYS do Y" directives, framework rules. Record the files read as `ruleSources` for the cache write.
+**Global rules** (cached — skipped on cache HIT, see Step 0.2): read root `CLAUDE.md`, `CLAUDE.local.md` when present, and the files they reference (guides, patterns). Extract: naming conventions, architectural constraints, "NEVER do X" / "ALWAYS do Y" directives, framework rules. Note the files you read: Step 0.9 passes them as `--source`.
 
 **Module rules** (never cached — always read fresh): module-level `CLAUDE.md` in directories of changed files. The set depends on the diff, so caching them under a diff-independent key would serve module X's rules to a review of module Y.
 
@@ -260,6 +249,14 @@ The gate order is load-bearing and lives in `scripts/select-files.py`: **secret 
 - `.md` is reviewable, because documentation that contradicts the diff is a finding this skill is expected to catch;
 - **deleted files stay reviewable.** A tool that reviews new content for defects is right to drop them; this skill is not that tool. Rule 7 gives Deleted files downstream-breakage scrutiny, and a deletion whose consumer is unchanged is a diff consisting of nothing *but* the deletion — dropping it would make the breakage invisible rather than cheap.
 
+**Resolve the workspaces.** Gate commands belong to the workspace that owns the changed files, not to the repository root — a monorepo with a `pom.xml` at the top must not answer a web-app change with `mvn test`:
+
+```bash
+git diff --name-only <resolved range> -- <filtered file list> | python3 scripts/workspaces.py --root "<repoRoot>" --files -
+```
+
+Output: `{"workspaces": [{"path", "files", "toolchain", "testPattern"}], "skipped": [{"path", "files", "reason"}]}`. This replaces the first guess of Step 0.0 for Phase 1, the Spec Existence Check and the project profile. At most 4 workspaces get gates, those with the most changed files first; the rest come back in `skipped`. `python3` missing → keep the toolchain from Step 0.0.
+
 **Report what was dropped.** The excluded counts go on the Phase 0 heartbeat and into the Phase 3 report (`references/phase-3-report.md`). A file removed from a review silently is the failure mode this layer risks introducing, so it is never silent.
 
 `python3` missing (Phase 0.0) → selection self-skips: every changed file is reviewable and every axis spawns, exactly as before. Like checkpointing, it is an optimization and never a correctness dependency.
@@ -274,7 +271,13 @@ mkdir -p .claude/cache .claude/reports .claude/review-all
 
 Without this, the first `Write` to `.claude/review-all/history.jsonl`, `.claude/review-all/state.json`, or `.claude/review-all/shots/...` on fresh repo crashes.
 
-If Step 0.0 reported a cache MISS: after the `mkdir`, write `.claude/cache/review-all-profile.json` using the v2 schema from Step 0.2, copying `schemaVersion` and `cacheKey` VERBATIM from the discover output — never recompute the key yourself (one hash implementation lives in `discover.sh`).
+If Step 0.0 reported a cache MISS and Step 0.5 extracted rules, store them — the script computes the hashes and writes the file, never write it by hand:
+
+```bash
+python3 scripts/rules-cache.py write --root "<repoRoot>" --source CLAUDE.md --source <other file read> <<'RULES'
+<extracted global rules text>
+RULES
+```
 
 ---
 
@@ -302,6 +305,8 @@ Output JSON: `{"open":[4200],"closed":[5173,3000,8080]}`. If any open port match
 If any of 1–4 fails → do NOT record PASS. Record `SKIP(stale-dev-server: <reason>)` and run the real build/typecheck command instead, or `N/A` if none is configured. A dev server you did not prove is live tells you nothing.
 
 ### Run these in parallel
+
+Once per entry of `workspaces` (Step 0.8), each command run **from inside that workspace's directory** (`<repoRoot>/<path>`). An empty command self-skips. For `ecosystem: js` the command shown is the script's body: run it by name through the project's package manager (`npm run lint`), so its local binaries resolve.
 
 | Gate | Command | Timeout |
 |------|---------|---------|
@@ -340,6 +345,8 @@ Tests:          PASS | FAIL(N failures) | SKIP(reason) | TIMEOUT | N/A [cmd: …
 Spec Existence: PASS | MISSING(list)
 Dependencies:   N/A | CHANGED(+X added, -Y removed, Z bumped)
 ```
+
+With more than one workspace, one row per gate and workspace: `Typecheck [apps/web]: PASS …`. Each `skipped` workspace gets a single row, `Gates [<path>]: SKIP(workspace cap)`.
 
 Hard rules:
 
