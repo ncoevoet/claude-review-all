@@ -34,7 +34,7 @@ For each finding, your output's `reason` field must state either:
 - `<gate_results>` — the Phase 1 deterministic-gate failures, when any gate failed. Context for grounding a finding (a failing test or type error is real evidence about behavior); never a finding in itself.
 - Source agent name (e.g., "bugs-and-security")
 - The full list of findings from that agent (each with `finding_id`, file:line, severity, evidence, root-cause key, confidence, and `corroborating_agents`)
-- The diff hunks and source for the files your findings reference (not the whole repo) — re-read the cited `file:line` yourself, and use `Read`/`Grep` on demand for the occasional cross-file check
+- The diff of the files your findings reference (no source files) — re-read the cited `file:line` yourself, and use `Read`/`Grep` on demand for the occasional cross-file check
 - Project Profile, CLAUDE.md rules
 - `other_reports` on a finding: what OTHER agents wrote under the same root-cause key (so you can mark cross-confirmed items)
 

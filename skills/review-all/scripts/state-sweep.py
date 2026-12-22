@@ -49,7 +49,7 @@ def now_iso():
     return datetime.now(tz=timezone.utc).isoformat()
 
 def parse_iso(s):
-    if not s:
+    if not isinstance(s, str):
         return None
     try:
         parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
@@ -118,7 +118,8 @@ def sweep(findings, head_sha, seen_keys, changed_keys, in_scope=None):
                 transitions["open_to_fixed"] += 1
             else:
                 if reviewed:
-                    entry["miss_count"] = int(entry.get("miss_count") or 0) + 1
+                    missed = entry.get("miss_count")
+                    entry["miss_count"] = (missed if isinstance(missed, int) else 0) + 1
                 if reviewed and entry["miss_count"] >= MISS_LIMIT:
                     entry["status"] = "stale"
                     transitions["open_to_stale"] += 1

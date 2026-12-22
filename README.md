@@ -29,6 +29,7 @@ Requires Claude Code, `git`, `bash`, `python3`. Without `python3` an interactive
 | `last commit`, `last N commits` | `HEAD~N..HEAD` |
 | `vs <branch>` | Current branch vs merge-base with `<branch>` |
 | `since <ref>` | Everything after `<ref>`: commits, staged and unstaged changes, but no untracked files |
+| `since <ref> --staged` | The same without the unstaged changes: what a commit made now would add to `<ref>` |
 | `<sha1>..<sha2>` | A commit range |
 | `PR #N` or `#N` | A GitHub PR (needs `gh`) |
 | _file paths_, `--paths a,b`, `--exclude x,y` | Narrow the diff to / away from these paths |
@@ -46,10 +47,10 @@ Requires Claude Code, `git`, `bash`, `python3`. Without `python3` an interactive
 ## How it works
 
 1. **Discover.** One script (`scripts/discover.sh`) detects the toolchain, test layout and available tools. In a monorepo the gate commands come from the workspace that owns the changed files (at most 4 per review; the rest is reported as skipped), not from the repository root. Rules extracted from `CLAUDE.md` are cached; toolchain data is re-probed every run.
-2. **Deterministic gates.** Typecheck, lint and scoped tests run in parallel. A new source file with public code and no test file is a 🔴 finding. A failing gate becomes a finding directly, and its output is passed to the agents as a `<gate_results>` block.
-3. **Plan.** `plan.py` resolves the diff and writes one prompt per agent into a run directory, so no diff is pasted into a prompt. It uses two selectors: `select-files.py` drops binaries, secrets, generated/vendor output and oversized files before any agent runs. `select-agents.py` picks the axes: six always run; security deep-dive, test-quality, API-contract and a11y/i18n run only when the diff contains matching files. Skipped axes are named in the report.
+2. **Plan.** `plan.py` resolves the diff and writes one prompt per agent into a run directory, so no diff is pasted into a prompt. It uses two selectors: `select-files.py` drops binaries, secrets, generated/vendor output and oversized files before any agent runs. `select-agents.py` picks the axes: six always run; security deep-dive, test-quality, API-contract and a11y/i18n run only when the diff contains matching files. Skipped axes are named in the report.
+3. **Deterministic gates.** Typecheck, lint and scoped tests run in parallel. A new source file with public code and no test file is a 🔴 finding. A failing gate becomes a finding directly, and its output is passed to the agents as a `<gate_results>` block.
 4. **Review in parallel.** Axes: standards, bugs+security, DRY, consistency, simplification, security deep-dive, performance, test quality, API contract, a11y/i18n. Every spawn names its model: `opus` for behavioral axes (bugs, security, performance, API contract) and `sonnet` for the others. Each agent gets the diff in its own file order (`agent-order.py`), plus per-language rule packs from `rules/`. Each agent submits its findings to the run directory under `.claude/review-all/checkpoints/` through `finalize.py`, which rejects malformed ones, so an interrupted run picks up where it stopped and an unchanged diff is not reviewed twice.
-5. **Dedupe and verify.** `finalize.py` also merges, scores and numbers the findings, and stops if an agent has not returned. Findings are grouped by root cause (the report says "Flagged independently by N agents"). Then a verifier (Haiku by default) tries to disprove each one: a behavior claim has to be backed by a quoted source line. Findings scoring ≥75 go in the report, 50–74 in the appendix, and the rest are dropped.
+5. **Dedupe and verify.** `finalize.py` also merges and numbers the findings, applies the verifiers' scores, and stops if an agent has not returned. Findings are grouped by root cause (the report says "Flagged independently by N agents"). Then a verifier (Haiku by default) tries to disprove each one: a behavior claim has to be backed by a quoted source line. Findings scoring ≥75 go in the report, 50–74 in the appendix, and the rest are dropped.
 6. **Claim classes.** A runtime, data or rendering claim that is backed only by reading the source gets the `unverified` verdict. It is shown in its own section with the observation that would settle it, and it never blocks a gate.
 7. **Report.** It opens with a verdict line, then gate results with a **Provenance** column (command, exit code, time), then findings by severity. It ends with a machine-readable `<!-- review-all-severity: {…} -->` tally.
 8. **Menu.** One step, with the finding IDs in the labels: fix every 🔴/🟠/🟡 (recommended), fix must-fix only, Triage one-by-one, or done. Type anything else in `Other`: a scope such as `I #7 #9`, or an action (export JSON/SARIF, ticket, tests, ask, post to PR, snooze, re-run). After a fix, the changed files get a delta review.
@@ -69,14 +70,14 @@ Findings you dismiss (`wontfix`), snooze, or that the verifier rejected are stor
 `/review-all gate` runs the same review but replaces the report and menu with `.claude/review-all/gate-verdict.json`. The script that writes it exits `0` for pass, `1` for blocked, `2` for malformed input. That is not the exit code of `claude -p`, which ends with `0` on a blocked gate too: a CI step has to read `pass` from the file, and should delete the file before the run.
 
 ```json
-{ "pass": false, "severityFloor": "critical", "partial": false, "action": "fix", "blockingCount": 1,
+{ "pass": false, "severityFloor": "critical", "partial": false, "unreviewed": [], "action": "fix", "blockingCount": 1,
   "blocking": [ {"id": "F3", "severity": "CRITICAL", "file": "src/x.ts", "line": 42, "title": "unguarded null deref",
                  "impact": "…", "fix": "…"} ] }
 ```
 
 A blocked verdict is a fix request: each `blocking[]` entry carries the location, the impact and the suggested fix, and `action` says what to do next (`none`, `fix` or `rerun`).
 
-By default only 🔴 findings block; `--severity important` makes 🟠 block too, and `--severity debt` requests fixes for 🔴, 🟠 and 🟡. A caller that identifies the tree by its own fingerprint passes it as `--reviewed-sha <value>` and reads it back in the verdict. Appendix and `unverified` findings never block. If any agent fails to return, the gate fails. See `references/phase-gate.md`.
+By default only 🔴 findings block; `--severity important` makes 🟠 block too, and `--severity debt` requests fixes for 🔴, 🟠 and 🟡. A caller that identifies the tree by its own fingerprint passes it as `--reviewed-sha <value>` and reads it back in the verdict. Appendix and `unverified` findings never block. The gate also fails, with `action: rerun`, when an agent did not return, or when a file of the target changed, or a tracked file joined it, while the review ran; `unreviewed` names the files. See `references/phase-gate.md`.
 
 ### Fixing: `gate --fix`
 
@@ -87,7 +88,7 @@ By default only 🔴 findings block; `--severity important` makes 🟠 block too
 3. It reviews the edited files, re-runs their typecheck, lint and tests, and writes a new verdict. A finding counts as fixed only when its file changed and the second review did not raise it again.
 4. If something still blocks, it repeats this once. After two rounds the verdict is final.
 
-The edits stay unstaged; it never commits, pushes, stages or rolls back. It applies nothing when the working tree is not the code it reviewed: a PR, a range that does not end at `HEAD`, or a `--staged` target whose files also have unstaged edits. A fix can restore the original line, so look at the diff before you commit.
+The edits stay unstaged; it never commits, pushes, stages or rolls back. It applies nothing when the working tree is not the code it reviewed: a PR, a commit other than `HEAD`, or a commit or `--staged` target whose files carry local edits that were not reviewed. A fix can restore the original line, so look at the diff before you commit.
 
 ## Use as a commit gate
 

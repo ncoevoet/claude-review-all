@@ -57,7 +57,10 @@ done
 need "$SKILL" 'finalize\.py put' "results submitted with put"
 need "$SKILL" 'A gate failure, a missing spec included, adds' "a missing spec is kept on its own proof"
 need "$REPORT" 'result\.json' "report rendered from result.json"
-need "$GATE" 'gate-verdict\.py < "<runDir>/export\.json"' "gate verdict read from export.json"
+need "$GATE" 'gate-verdict\.py --run-dir <runDir>' "gate verdict read from the closed run"
+need "$GATE" 'Delete the verdict file of an earlier run' "an old pass cannot stand for a run that stopped"
+need "$GATE" 'Exit 2 writes no verdict' "a refused verdict is not written by hand"
+need "$GATE" 'a file edited after the reviewers read it' "unreviewed edits fail closed"
 need "$MENU" 'finalize\.py mark .*--status' "dismissals recorded by the script"
 need "$MENU" 'finalize\.py mark .*--outcome' "fix outcomes recorded by the script"
 need "$MENU" 'plan\.py .*--follow-up' "delta review planned as a follow-up"
@@ -72,6 +75,9 @@ need "$GATE" 'never emit one on `\[\]` here' "gate --fix does not pass on an emp
 need "$SKILL" "that run's verdict stands" "an empty follow-up is not an empty target"
 need "$GATE" 'At most 2 fix rounds' "gate --fix terminates"
 need "$GATE" 'Never\*\*: commit, push, stage' "gate --fix leaves git alone"
+need "$GATE" "is the user's decision, never this flow's" "gate --fix does not dismiss findings by itself"
+need "$GATE" 'in doubt at another place whose lines are as the previous run saw them' "the rule for a doubt elsewhere is the script's"
+need "$SKILL" 'since <ref> --staged' "a commit gate can review the index"
 
 # --- helpers that plan.py and finalize.py now run: a direct call would do the work twice ---
 removed='checkpoint\.py (load|save)|python3 scripts/(select-files|select-agents|agent-order|workspaces|dedupe|state-sweep)\.py'

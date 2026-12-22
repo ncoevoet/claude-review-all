@@ -193,7 +193,7 @@ After any non-terminal choice — a completed fix, a finished triage pass, or an
 
 When apply-fixes (a primary fix option, an `Other` expression, `fix <agent-id>`, or Triage) completes AND **all** post-fix gates pass (Typecheck ✅ + Lint ✅ + Tests ✅, ignoring any gate that was N/A or SKIP before fixes), the orchestrator runs a scoped **delta review** before re-presenting the menu:
 
-- Scope = the just-edited files only (the actual fix target set, not the original review target): `plan.py --repo <root> --follow-up <runDir>` finds them and prints a new `runDir` (`null` → no file changed, skip the delta review).
+- Scope = the just-edited files only (the actual fix target set, not the original review target): `plan.py --follow-up <runDir>`, called from the directory of the first `plan.py` call, finds them and prints a new `runDir` (`null` → no file changed, skip the delta review).
 - Phases run: 1 → 2 (parallel agents on the narrow slice) → 2.5 (verify) → 3 (delta report). Finding numbers continue where the first report stopped; `carried` lists the earlier findings not shown to be resolved, with the reason.
 - Delta report appended to the existing report under a new `## Post-fix delta` section. No new file written.
 - **Also auto-offer "Generate tests for a finding"** for any just-fixed finding whose source file gained no co-located test — surface it as a one-line suggestion before re-opening the menu.

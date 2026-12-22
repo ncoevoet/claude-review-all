@@ -32,6 +32,7 @@ from collections import defaultdict
 
 DEFAULT_SUGGESTED_CAP = 10
 DEFAULT_QUESTION_CAP = 8
+SEVERITIES = ("CRITICAL", "IMPORTANT", "DEBT", "SUGGESTED", "QUESTION")
 
 def resolve_cap(cli_val, env_name, default):
     """CLI arg > env var > default. 0 means unlimited. Bad values fall back."""
@@ -62,9 +63,13 @@ def parse_cli_cap(flag):
         sys.exit(2)
     return None
 
-# Primary = most evidence-rich finding in the group (longest evidence string).
+# Primary = the most severe finding of the group, then the most evidence-rich one: a milder
+# duplicate must not take a blocking finding out of a gate, or into a capped tier.
 def pick_primary(findings):
-    return max(findings, key=lambda f: len(f.get("evidence", "")))
+    def rank(f):
+        severity = f.get("severity")
+        return -SEVERITIES.index(severity) if severity in SEVERITIES else -len(SEVERITIES)
+    return max(findings, key=lambda f: (rank(f), len(f.get("evidence", ""))))
 
 def dedupe(items, suggested_cap, question_cap):
     """Return (kept, dropped): one primary per root_cause_key, then the per-tier caps."""
@@ -102,10 +107,10 @@ def dedupe(items, suggested_cap, question_cap):
             by_sev[sev] = bucket[:cap]
 
     kept_final = []
-    for sev in ("CRITICAL", "IMPORTANT", "DEBT", "SUGGESTED", "QUESTION"):
+    for sev in SEVERITIES:
         kept_final.extend(by_sev.get(sev, []))
     for sev, fs in by_sev.items():
-        if sev not in ("CRITICAL", "IMPORTANT", "DEBT", "SUGGESTED", "QUESTION"):
+        if sev not in SEVERITIES:
             kept_final.extend(fs)
     return kept_final, dropped
 

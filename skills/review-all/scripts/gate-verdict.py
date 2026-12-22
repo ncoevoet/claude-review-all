@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """gate-verdict.py — review-all `gate` mode pass/fail decision.
 
-Reads the verified KEPT findings (Phase 2.5 survivors, score >= 75) as a JSON
-array on stdin and emits a machine-readable gate verdict: does any confirmed
+Reads the verified KEPT findings (Phase 2.5 survivors, score >= 75), from a closed
+run (`--run-dir`) or as a JSON array on stdin, and emits a machine-readable gate verdict: does any confirmed
 finding meet or exceed the configured severity floor? This is what makes
 review-all consumable as a blocking gate by a CI step or an autonomous loop —
 no human report, no interactive menu, just `{pass, blocking[]}` + an exit code.
@@ -17,7 +17,7 @@ source of the finding shape) via path import, since the filename's hyphen makes
 it non-importable by name.
 
 Output object (also written to --out):
-  { "pass", "action", "severityFloor", "reviewedSha", "blockingCount",
+  { "pass", "action", "partial", "unreviewed", "severityFloor", "reviewedSha", "blockingCount",
     "blocking": [{id, severity, confidence, file, line, title,
                   root_cause_key, impact, fix}],
     "summary": {critical, important, debt, suggested, question},
@@ -28,12 +28,16 @@ and how to repair it. `action` tells the caller what to do next: "none" (pass),
 "fix" (repair `blocking`, then gate again), "rerun" (coverage was partial and
 nothing blocks: there is nothing to repair, the review has to run again).
 
+With `--run-dir` the run decides by itself whether its coverage was partial: returns
+that never came, or files edited after the reviewers read them (`unreviewed`). The
+verdict goes to the configured `gateVerdictFile` and carries the reviewed commit.
+
 Exit 0 = pass (nothing at/above floor). Exit 1 = blocked (>=1 blocking finding).
 Exit 2 = malformed input or bad arguments.
 
 Usage:
-  gate-verdict.py [--severity critical|important|debt|suggested|question]
-                  [--out PATH] [--reviewed-sha SHA] [--timestamp TS]
+  gate-verdict.py --run-dir D [--severity critical|important|debt|suggested|question]
+  gate-verdict.py [--severity …] [--out PATH] [--reviewed-sha SHA] [--partial]   findings on stdin
 """
 
 import argparse
@@ -88,7 +92,8 @@ def _load_sibling_normalize():
         return _normalize, severities
 
 
-def build_verdict(findings, floor, reviewed_sha, ts, severities, partial=False):
+def build_verdict(findings, floor, reviewed_sha, ts, severities, partial=False, unreviewed=()):
+    partial = partial or bool(unreviewed)
     floor = floor.upper()
     floor_rank = SEVERITY_RANK.get(floor, SEVERITY_RANK["CRITICAL"])
 
@@ -121,6 +126,7 @@ def build_verdict(findings, floor, reviewed_sha, ts, severities, partial=False):
         "severityFloor": floor.lower(),
         "reviewedSha": reviewed_sha,
         "partial": partial,
+        "unreviewed": list(unreviewed),
         "pass": len(blocking) == 0 and not partial,
         "action": "fix" if blocking else "rerun" if partial else "none",
         "blockingCount": len(blocking),
@@ -129,12 +135,25 @@ def build_verdict(findings, floor, reviewed_sha, ts, severities, partial=False):
     }
 
 
+def read_run(directory):
+    """(plan, result, findings) of a closed run; ValueError when it has none."""
+    documents = []
+    for name in ("plan.json", "result.json", "export.json"):
+        try:
+            with open(os.path.join(directory, name), encoding="utf-8", errors="surrogateescape") as fh:
+                documents.append(json.load(fh))
+        except FileNotFoundError:
+            raise ValueError(f"{directory} has no {name}: `finalize.py close` has not run since the last return")
+    return documents
+
+
 def main():
     ap = argparse.ArgumentParser(prog="gate-verdict.py", add_help=True)
     ap.add_argument(
         "--severity", default="critical",
         choices=("critical", "important", "debt", "suggested", "question"),
         help="severity floor — findings at or above this block the gate")
+    ap.add_argument("--run-dir", help="closed review run to judge, instead of findings on stdin")
     ap.add_argument("--out", help="also write the verdict JSON to this path")
     ap.add_argument("--reviewed-sha", default=None)
     ap.add_argument("--timestamp", default=None)
@@ -148,8 +167,12 @@ def main():
     ts = args.timestamp or datetime.datetime.now(
         datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    plan, result = {}, {}
     try:
-        raw = json.load(sys.stdin)
+        if args.run_dir:
+            plan, result, raw = read_run(args.run_dir)
+        else:
+            raw = json.load(sys.stdin)
         if not isinstance(raw, list):
             raise ValueError("input must be a JSON array of findings")
     except (json.JSONDecodeError, ValueError) as ex:
@@ -157,13 +180,16 @@ def main():
         sys.exit(2)
 
     findings = [normalize(f) for f in raw if isinstance(f, dict)]
+    head = result.get("head") or ""
     verdict = build_verdict(
-        findings, args.severity, args.reviewed_sha, ts, severities, args.partial)
+        findings, args.severity, args.reviewed_sha or (None if head.startswith("diff-") else head) or None,
+        ts, severities, args.partial or result.get("partial", False), result.get("unreviewed", ()))
 
     payload = json.dumps(verdict, indent=2)
-    if args.out:
-        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-        with open(args.out, "w", encoding="utf-8") as fh:
+    out = args.out or plan.get("gateVerdictFile")
+    if out:
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as fh:
             fh.write(payload)
             fh.write("\n")
     sys.stdout.write(payload)

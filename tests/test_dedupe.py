@@ -37,6 +37,14 @@ class TestDedupe(unittest.TestCase):
         self.assertEqual(out["kept"][0]["id"], "2")
         self.assertEqual(out["kept"][0]["confirmed_by"], ["a"])
 
+    def test_the_most_severe_report_represents_the_group(self):
+        findings = [{"id": str(n), "root_cause_key": "k", "severity": severity, "source_agent": agent, "evidence": text}
+                    for n, (severity, agent, text) in enumerate(
+                        [("SUGGESTED", "a", "a very long evidence string"), ("CRITICAL", "b", "e"),
+                         ("CRITICAL", "c", "longer")])]
+        out = json.loads(run(findings, ["--suggested-cap", "1"]).stdout)
+        self.assertEqual([(f["id"], f["severity"], f["confirmed_by"]) for f in out["kept"]], [("2", "CRITICAL", ["a", "b"])])
+
     def test_suggested_cap_drops_overflow(self):
         out = json.loads(run(suggested(5), ["--suggested-cap", "2"]).stdout)
         self.assertEqual(len([f for f in out["kept"] if f["severity"] == "SUGGESTED"]), 2)

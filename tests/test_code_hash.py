@@ -79,6 +79,12 @@ class TestCodeHash(unittest.TestCase):
         self.assertIsNone(code_hash.locate(["new"] + lines + lines, 10, digest), "two copies prove nothing")
         self.assertIsNone(code_hash.locate([], 10, digest))
 
+    def test_locate_beyond_the_end_of_a_file(self):
+        lines, nothing = [f"l{n}" for n in range(1, 21)], code_hash.window_hash([], 5)
+        self.assertEqual(code_hash.window_hash(lines, 50), nothing)
+        self.assertIsNone(code_hash.locate(lines, 50, nothing), "no code there: any other wrong line would match")
+        self.assertEqual(code_hash.locate([], 5, nothing), 5, "a deleted file stays deleted")
+
     def test_locate_does_not_match_windows_cut_by_the_file_edge(self):
         digest = code_hash.window_hash(["a", "b", "c", "d"], 1)
         self.assertIsNone(code_hash.locate(["x", "x", "x", "a", "b", "c", "d"], 1, digest))

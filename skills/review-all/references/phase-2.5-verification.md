@@ -6,20 +6,22 @@ Loaded by `/review-all` Phase 2.5. Eliminates duplicates, verifies survivors via
 
 `collect` reads `stateFile` per the rules in **`state-file.md`** (sibling of this file) and drops, before anything is verified:
 
-- a finding whose entry is `wontfix` (with matching `code_hash`) or `snoozed` (with a future `snoozed_until`);
-- a finding whose entry is `rejected` with matching `code_hash` **and** a stored `verifier_version` equal to the current one — a verifier already refuted it on identical code under identical instructions. **Except at 🔴 CRITICAL**: a 🔴 candidate is always sent to a verifier regardless of a stored rejection (`state-file.md` → *Machine rejections vs. human dismissals*). Counted as `rejected` in the output; report it as `skipped N previously-rejected findings`.
+- a finding whose entry is `wontfix` and covers it (same code, same place), or `snoozed` with a future `snoozed_until`;
+- a finding whose entry is `rejected`, covers it, **and** has a stored `verifier_version` equal to the current one — a verifier already refuted it on identical code under identical instructions. **Except at 🔴 CRITICAL**: a 🔴 candidate is always sent to a verifier regardless of a stored rejection (`state-file.md` → *Machine rejections vs. human dismissals*). Counted as `rejected` in the output; report it as `skipped N previously-rejected findings`.
 
-An `open` entry with the same `code_hash`, HEAD and verifier version lends its stored score and verdict, and the finding skips the verifier (`reused` in the output). A `verifier_version` bump invalidates all of them. After the verifiers, `close` writes the outcome back. An `unverified` verdict is never recorded as `rejected` — it is an open question, not a refutation.
+A `gates` finding with its provenance is dropped only by a snooze, or by a `wontfix` given at the same severity or above.
+
+An `open` entry stored by the same run key (same HEAD, same diff) with the same severity and verifier version lends its score and verdict, and the finding skips the verifier (`reused` in the output). A `verifier_version` bump invalidates all of them. After the verifiers, `close` writes the outcome back. An `unverified` verdict is never recorded as `rejected` — it is an open question, not a refutation.
 
 ## Step 2.5a — Dedupe (cheap, before verify)
 
-`collect` groups the findings of every slot by `root_cause_key`, keeps the most evidence-rich one, lists the other agents that raised the same key in `confirmed_by`, and applies the global caps (prevents the report drowning in noise — with 10 agents the per-agent quotas alone allow up to 30 SUGGESTED + 20 QUESTION):
+`collect` groups the findings of every slot by `root_cause_key`, keeps the most severe one (the longest evidence breaks a tie), lists the other agents that raised the same key in `confirmed_by`, and applies the global caps (prevents the report drowning in noise — with 10 agents the per-agent quotas alone allow up to 30 SUGGESTED + 20 QUESTION):
 
 - at most `suggestedGlobalCap` (default 10) SUGGESTED findings, ranked by `confirmed_by` count then evidence richness. `0` = no cap.
 - at most `questionGlobalCap` (default 8) QUESTION findings (same ranking). `0` = no cap.
 - CRITICAL / IMPORTANT / DEBT have no global cap — never drop a real bug for noise reasons.
 
-A finding of the `gates` slot with its command, exit code and time stays the primary whoever else raised it: the tool's own report is the proof.
+A finding of the `gates` slot with its command, exit code and time stays the primary whoever else raised it: the tool's own report is the proof. It takes the highest severity any agent gave the same key.
 
 ## Step 2.5b — Batch Verification
 
@@ -29,7 +31,7 @@ Persona: `verifier.md`. Spawn ONE verifier per source agent, IN PARALLEL — eac
 
 **Effort**: every verifier spawn — batch and Step 2.5b-vote — passes `effort` from the `verifierEffort` config key (default `high`). The citation gate and the disproof checks are exactly the work lower effort is documented to skip, and Haiku keeps `high` cheap.
 
-Each verifier receives: source agent's findings — each carrying `corroborating_agents`, the count of distinct agents that reported that root cause (from `dedupe.py`; a where-to-look prior and borderline tiebreak, never a substitute for the citation gate) — the **diff hunks and source for the files its findings reference** (not the whole diff or all source files), Project Profile, CLAUDE.md rules, the `<review_instructions>` block when the repo has a `REVIEW.md`, the `<gate_results>` block when a Phase 1 gate failed, and the cross-agent confirmation map (to apply the +10 cross-confirmation bonus). Scoping the input to the findings' files — instead of pre-loading the entire diff once per source agent — is the main verifier token saving and costs no precision: the verifier is already instructed to re-read the cited `file:line` itself (step 1), and uses `Read`/`Grep` on demand for the occasional cross-file check ("pattern in 5+ files", "handled by a caller elsewhere"). Snoozed/`wontfix` findings already filtered in Step 2.5.0 — verifier never sees them.
+Each verifier receives: source agent's findings — each carrying `corroborating_agents`, the count of distinct agents that reported that root cause (from `dedupe.py`; a where-to-look prior and borderline tiebreak, never a substitute for the citation gate) — the **diff of the files its findings reference** (not the whole diff, and no source files), Project Profile, CLAUDE.md rules, the `<review_instructions>` block when the repo has a `REVIEW.md`, the `<gate_results>` block when a Phase 1 gate failed, and, per finding, `other_reports`: what other agents wrote under the same key (to apply the +10 cross-confirmation bonus). Scoping the input to the findings' files — instead of pre-loading the entire diff once per source agent — is the main verifier token saving and costs no precision: the verifier is already instructed to re-read the cited `file:line` itself (step 1), and uses `Read`/`Grep` on demand for the occasional cross-file check ("pattern in 5+ files", "handled by a caller elsewhere"). Snoozed/`wontfix` findings already filtered in Step 2.5.0 — verifier never sees them.
 
 **When no verifier can be spawned**, `close` refuses to go on with zero batches returned. Do the verification yourself, from `verifier.md` and one batch at a time, and submit it with `put --slot verify/<axis> --verified-by orchestrator`: the report then says who verified.
 

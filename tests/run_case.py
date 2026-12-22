@@ -101,6 +101,13 @@ class RunCase(unittest.TestCase):
         self.ok("close", report["runDir"], *close)
         return report, self.plan_file(report, "result.json")
 
+    def gate(self, run_dir, *args):
+        """Verdict of gate-verdict.py on a run, at the debt floor."""
+        proc = subprocess.run([sys.executable, os.path.join(SCRIPTS, "gate-verdict.py"), "--run-dir", run_dir,
+                               "--severity", "debt", *args], cwd=self.tmp, env=ENV, capture_output=True, text=True)
+        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        return json.loads(proc.stdout)
+
     def state(self):
         with open(os.path.join(self.repo, ".claude/review-all/state.json"), encoding="utf-8") as fh:
             return json.load(fh)["findings"]

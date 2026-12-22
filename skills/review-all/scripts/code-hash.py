@@ -33,8 +33,12 @@ CONTEXT_LINES = 3
 
 
 def split_lines(data):
-    """Lines of a file's bytes; None (no such file) and an empty file differ only in the caller."""
-    return data.decode("utf-8", "surrogateescape").split("\n") if data is not None else []
+    """Lines of a file's bytes; None (no such file) and an empty file differ only in the caller.
+
+    Without the `\\r` of CRLF: git may write it in the working tree and leave it out of the index and commits.
+    """
+    text = data.decode("utf-8", "surrogateescape") if data is not None else None
+    return [line.removesuffix("\r") for line in text.split("\n")] if text is not None else []
 
 
 def window_hash(lines, line):
@@ -50,8 +54,10 @@ def locate(lines, line, digest):
     Code above a finding moves it without changing it, so a mismatch at the stored
     line is followed by a search. Only a full window with exactly one match counts:
     one cut by the file's edge, or a duplicated block, could be somebody else's code.
+    A line beyond the end of a file has no code at all, so it matches nothing; the lines
+    of a file that does not exist (a deletion) match each other.
     """
-    if window_hash(lines, line) == digest:
+    if window_hash(lines, line) == digest and (line <= len(lines) or not lines):
         return line
     candidates = range(CONTEXT_LINES + 1, len(lines) - CONTEXT_LINES + 1)
     found = [n for n in candidates if window_hash(lines, n) == digest]
@@ -74,7 +80,7 @@ def anchored(repo_root, file_line):
 
 def anchorless(file_line, severity, root_cause_key):
     payload = f"{file_line}|{severity}|{root_cause_key}"
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(payload.encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def main():

@@ -113,10 +113,11 @@ Otherwise parse `$ARGUMENTS`.
 | `vs <branch>` or `branch...HEAD` | the current branch since its merge-base with `<branch>` | `-- <branch>...HEAD` |
 | `<sha1>..<sha2>` | that range | `-- <sha1>..<sha2>` |
 | `since <ref>` | everything after `<ref>`: commits, staged and unstaged changes; no untracked files | `-- <ref>` |
+| `since <ref> --staged` | what a commit made now would add to `<ref>`: the commits after it and the staged changes | `-- --cached <ref>` |
 | `PR #N` or `#N` | the pull request; `gh pr view N --json title,body,headRefOid` gives its intent and head | `gh pr diff N \| python3 scripts/plan.py … --diff-file - --tree <headRefOid>`; without `--tree` when that commit is not in the clone |
 | file paths | those files, against HEAD | `-- HEAD -- <files>` |
 
-`--paths a/b,c/d` (keep only) and `--exclude x,y` (drop) compose with every form above, e.g. `PR #42 --paths apps/web,libs/shared`. Each takes comma-separated path prefixes, no globs; pass them to `plan.py` unchanged.
+`--paths a/b,c/d` (keep only) and `--exclude x,y` (drop) compose with every form above, e.g. `PR #42 --paths apps/web,libs/shared`. Each takes comma-separated path prefixes, no globs, relative to the repository root (an absolute path inside it works too); pass them to `plan.py` unchanged.
 
 **Multi-workspace interactive scope prompt**: list the target's files (`git diff --name-only`, `gh pr diff N --name-only`). After applying any explicit `--paths`/`--exclude`, if the list still exceeds 50 files AND touches more than one top-level workspace root, prompt once via `AskUserQuestion` (`multiSelect: true`) with the detected roots as options and "Review all" as the default. Workspace root detection (in priority order):
 
@@ -224,11 +225,11 @@ One call turns the target into a run directory: which files are reviewed, in whi
 python3 scripts/plan.py [--paths a,b] [--exclude x,y] [--codegraph '<Step 0.7 map as JSON>'] <target from Step 0.1>
 ```
 
-Call it once, after the scope prompts. Exit 2 names what is wrong with the arguments or the config: correct it, never work around it. Keep the JSON it prints; every later phase uses it:
+Call it once, after the scope prompts. Exit 2 names what is wrong with the arguments, the config or the tree (a `--paths` prefix or path that matches nothing, a target made only of conflicted files): correct it, or report it and stop. It never means that there is nothing to review. Keep the JSON it prints; every later phase uses it:
 
 | Field | Used by |
 |-------|---------|
-| `runDir` | every `finalize.py` call. `null` → the target is empty: say so and stop (gate mode: emit the verdict on `[]`). After `--follow-up`, `null` means that no file changed since the run it follows: that run's verdict stands, and an empty one would be a false pass |
+| `runDir` | every `finalize.py` call. `null` → the target is empty, or no changed file is below `--paths`; the last of `warnings` says which. Say so and stop (gate mode: emit the verdict on `[]`, `phase-gate.md` step 5). After `--follow-up`, `null` means that no file changed since the run it follows: that run's verdict stands, and an empty one would be a false pass |
 | `counts`, `excluded`, `changeTypes`, `warnings` | Phase 0 heartbeat, `<project_profile>`, Phase 3 report |
 | `workspaces`, `skippedWorkspaces` | Phase 1: gate commands and test patterns per workspace, at most 4, those with the most changed files first |
 | `slots`, `skippedAxes` | Phase 2: one entry per agent to run, and why the other axes are absent |
@@ -324,7 +325,7 @@ Spec Existence: PASS | MISSING(list)
 Dependencies:   N/A | CHANGED(+X added, -Y removed, Z bumped)
 ```
 
-With more than one workspace, one row per gate and workspace: `Typecheck [apps/web]: PASS …`. Each `skipped` workspace gets a single row, `Gates [<path>]: SKIP(workspace cap)`.
+With more than one workspace, one row per gate and workspace: `Typecheck [apps/web]: PASS …`. Each entry of `skippedWorkspaces` gets a single row, `Gates [<path>]: SKIP(workspace cap)`.
 
 Hard rules:
 
@@ -407,7 +408,7 @@ Do the work yourself; do NOT spawn sub-agents.
 
 - `<review_instructions>` is the repo's `REVIEW.md`, verbatim, and leads because it is the highest-priority input; its limits are stated in `agents/_shared.md`.
 - `<language_rules>` are the packs of `rules/` for the languages in this agent's slice (`languageRules: false` disables them).
-- **Dismissed-finding digest** — `<previously_dismissed>`: up to 30 entries of `stateFile` with `status: wontfix`, `status: snoozed` and a future `snoozed_until`, or `status: rejected` by the current verifier version (labelled `REJECTED score <N>`; such an entry never suppresses a 🔴 CRITICAL). It spares re-deriving what was already dismissed; the Phase 2.5 Step 2.5.0 central drop stays the guarantee. Agents match on diff-membership: a dismissed location that this diff changed is raised normally.
+- **Dismissed-finding digest** — `<previously_dismissed>`: up to 30 entries of `stateFile` with `status: wontfix`, `status: snoozed` and a future `snoozed_until`, or `status: rejected` by the current verifier version (labelled `REJECTED score <N>`; such an entry never suppresses a 🔴 CRITICAL). A `wontfix` or `rejected` entry whose code is not in the reviewed tree is left out. It spares re-deriving what was already dismissed; the Phase 2.5 Step 2.5.0 central drop stays the guarantee. Agents match on diff-membership: a dismissed location that this diff changed is raised normally.
 - `<diff>` holds the agent's own files, each axis in a different file order so the passes do not share one positional blind spot; hunks inside a file are never reordered.
 
 ---
@@ -453,7 +454,10 @@ When `verifierVotes > 1` (config, default `1`), 🔴/🟠 survivors get majority
 `put` rejects a return with a missing or invalid field (for a verdict: `keep`/`appendix`/`drop`/`unverified`, its `claim_class`, and `needs_observation` when unverified) while the agent can still correct it. `collect` and `close` exit 3 with a `missing` list while a planned agent or verifier has not returned; a slot resumed from checkpoint counts as returned. On exit 3:
 
 1. Re-spawn each missing slot ONCE, with the same prompt, `model` and `effort` as its first spawn (a re-spawn always lands in a later turn, so an omitted `effort` silently drops to the session level). A missing `gates` slot is yours to submit.
-2. Call the command again. Still missing → add `--partial`: the report opens with `⚠️ PARTIAL REVIEW — the following agents did not complete: <list>`, from `incomplete` in `result.json`. Never drop one silently — the user must see what coverage they did not get.
+2. Call the command again. Still missing → add `--partial`: the report opens with `⚠️ PARTIAL REVIEW — the following agents did not complete: <list>`, from `incomplete` in `result.json`. Never drop one silently — the user must see what coverage they did not get. `close` still exits 3 with `--partial` when no verifier batch returned at all: verify the batches yourself and submit them with `put --verified-by orchestrator` (`phase-2.5-verification.md`, Step 2.5b).
+3. **A `put` after `collect` or `close` undoes them**: a return that arrives late is not lost, but `close` and the gate verdict refuse to go on until the steps after it have run again.
+
+**Edits made during the review.** `unreviewed` in `close`'s output lists the files that changed after the reviewers read them, the tracked ones that joined the target since, and those in conflict. Name them in the report; a gate does not pass with one.
 
 **Every gate has a terminal state.** Typecheck/Lint/Tests/Spec Existence/Dependencies must each be one of `PASS|FAIL|SKIP|TIMEOUT|N/A`. No `running`, no missing entries. No script checks this one.
 

@@ -41,7 +41,9 @@ Path: `.claude/review-all/state.json` (location overridable via `.claude/review-
       "score": 82,
       "verdict": "keep|appendix|drop",
       "wontfix_reason": "<why, when given; snoozed_reason likewise>",
-      "verifier_version": 2
+      "also": [{"status": "wontfix", "file_line": "…", "code_hash": "…", "severity": "…", "last_seen_at": "…"}],
+      "verifier_version": 2,
+      "run_key": "<key of the run that scored it>"
     }
   }
 }
@@ -63,28 +65,31 @@ Path: `.claude/review-all/state.json` (location overridable via `.claude/review-
 1. **Load** `state.json`. If absent, treat as empty.
 2. **Before verification**, for each candidate finding:
    - `code_hash` *matches current code at `file_line`* when the same seven lines are found there or, after lines were added or removed above, elsewhere in the file.
-   - If status is `wontfix` and `code_hash` matches current code at `file_line` → drop without spending a verifier.
-   - If status is `snoozed` and `snoozed_until` is in the future → drop.
-   - If status is `rejected` AND `code_hash` matches current code at `file_line` AND the stored
+   - An entry *covers* a candidate when its `code_hash` matches and the candidate lies within those seven lines. One key can name several places in a file; a decision about one of them says nothing about the others, and `also` keeps the earlier `wontfix` decisions when another place is dismissed, or raised while the dismissed code is not in the reviewed tree. The hash leaves out the `\r` of CRLF, which git may write in the working tree only. A finding without a line is covered by a dismissal without one, whatever severity it is raised at.
+   - If status is `snoozed` and `snoozed_until` is in the future → drop, wherever the candidate is and whatever its code: a snooze is a date, not a judgment of the code.
+   - If status is `wontfix` and the entry covers the candidate, or a decision in `also` does → drop without spending a verifier.
+   - If status is `rejected` AND the entry covers the candidate AND the stored
      `verifier_version` equals the current `verifier.md` frontmatter `version` → drop without
      spending a verifier, **unless the candidate's severity is 🔴 CRITICAL** (see *Machine
      rejections* below). Log "skipped N previously-rejected findings".
-   - If status is `open` AND `last_seen_sha == HEAD` AND `code_hash` matches current code AND severity and `verifier_version` are the same → reuse the stored `score` and `verdict` (skip verifier). Log "reused state for N findings". An entry without a stored score is verified again. This is the idempotent-re-run case (running `/review-all` twice on the same commit).
+   - A `gates` finding with its provenance ignores a `rejected` entry, and a `wontfix` given at a lower severity: a command that fails now outweighs both.
+   - If status is `open` AND the entry covers the candidate AND `run_key`, severity and `verifier_version` are the same → reuse the stored `score` and `verdict` (skip verifier). Log "reused state for N findings". An entry without a stored score is verified again. The run key covers HEAD and the exact diff, so this is the idempotent-re-run case only (`/review-all` twice on the same tree): a verdict rests on all the code that was reviewed with it.
 3. **After verification**, for every kept/appendix finding:
    - If new key → insert as `open`, `first_seen_sha = HEAD`, `last_seen_sha = HEAD`, `miss_count = 0`.
-   - If existing → update `last_seen_sha = HEAD`, `last_seen_at`, `file_line`, `code_hash`, `score`, `verdict`, reset `miss_count = 0`.
+   - If existing → update `last_seen_sha = HEAD`, `last_seen_at`, `file_line`, `code_hash`, `score`, `verdict`, `run_key`, reset `miss_count = 0`.
    - If existing AND status was `fixed` or `stale` → set status back to `open` and clear `fix_commit_sha` (regression: a resolved finding re-surfaced).
    - For every finding a verifier returned as `drop`, insert or update its entry with
      `status: rejected`, the current `file_line`, `severity`, `code_hash`, `last_seen_sha = HEAD`,
-     and the `verifier_version` that produced the drop. `unverified` verdicts are **not** recorded
-     as rejected — they are open questions, not refutations.
+     and the `verifier_version` that produced the drop. An existing `wontfix` or `snoozed` entry
+     stays as it is, and so does a `rejected` one that does not cover the finding. `unverified`
+     verdicts are **not** recorded as rejected — they are open questions, not refutations.
 4. **Sweep** existing entries not re-seen in this run (only those the run could have seen, see below):
    - `open` entry, `code_hash` no longer matches code at `file_line` (or file deleted) → transition to `fixed`, set `fix_commit_sha = HEAD`.
    - `open` entry, code still matches → increment `miss_count`. If `miss_count >= 2` → transition to `stale`.
    - `snoozed` entry, `snoozed_until` in the past → transition to `open` (resume normal lifecycle; will be re-evaluated next run that surfaces it).
    - `rejected` and `wontfix` entries are not swept. Their `code_hash` is compared when a run raises the finding again (rule 2): on changed code the dismissal no longer applies, the finding is verified from scratch, and a kept one becomes `open`. Sweeping them would let a branch that rewrote the code erase a dismissal that still holds on every other branch.
    - Time-bound fallback: for `open` entries only, if `last_seen_at` is older than 30 days → transition to `stale`. Prevents entries with `miss_count == 1` (or suppressed by `skipAgents`) from sitting around indefinitely. `snoozed` entries are NOT subject to this rule — their lifetime is bounded by `snoozed_until` (handled by the preceding `snoozed → open` transition), and a long snooze (e.g. 90 days) must not be silently promoted to `stale` at day 30.
-5. **Write** state back atomically (whole file, under the lock).
+5. **Write** state back atomically (whole file, under the lock). An entry that is not an object is kept as it is; a file that holds no finding history at all stops the run instead of being overwritten.
 
 ## What a run may conclude
 
@@ -104,7 +109,7 @@ When the reviewed commit is not in the clone (a PR diff read from the host), the
 `wontfix` is a **decision**; `rejected` is a **score**. They are stored in the same file and read by
 the same Step 2.5.0 filter, but they are not equally trusted, because a stored score can preserve a
 mistake indefinitely and this skill documents verifier mis-scoring on novel patterns as its weak
-spot (`README.md` → Pros/Cons).
+spot (`README.md` → Limits).
 
 Three independent invalidations bound a `rejected` entry, and any one of them reopens it:
 
@@ -140,7 +145,7 @@ Each one-shot migration is identified by a string id stored in the top-level `mi
 ## Code hash computation
 
 **Do not compute this by hand.** One implementation lives in `scripts/code-hash.py`, for the same
-reason the profile cache key lives only in `discover.sh`: a hash that two producers derive
+reason the rules cache is hashed only by `rules-cache.py`: a hash that two producers derive
 independently is a hash that silently stops matching, and every `wontfix` suppression, reused
 verdict and `rejected` machine-dismissal in this file is decided by that comparison.
 
@@ -149,6 +154,6 @@ python3 scripts/code-hash.py anchored "$REPO_ROOT" "src/users/UserService.ts:42"
 python3 scripts/code-hash.py anchorless "<file_line>" "<severity>" "<root_cause_key>"
 ```
 
-For each finding with a concrete `file:line`, `code_hash = sha256(<3 lines before>\n<flagged line>\n<3 lines after>)`, joined with `\n`, 1-based lines clamped to the file. The ±3 context lines make the hash robust to whitespace-only edits elsewhere in the file while still detecting real code changes at the flagged location. A missing or unreadable file hashes the empty string, so a deletion never matches a hash taken while the file existed — the entry reopens rather than silently staying suppressed.
+For each finding with a concrete `file:line`, `code_hash = sha256(<3 lines before>\n<flagged line>\n<3 lines after>)`, joined with `\n`, 1-based lines clamped to the file. The ±3 context lines make the hash robust to whitespace-only edits elsewhere in the file while still detecting real code changes at the flagged location. The stored line is tried first, then the rest of the file; a line beyond the end of the file matches nothing. A missing or unreadable file hashes the empty string, so a deletion never matches a hash taken while the file existed — the entry reopens rather than silently staying suppressed.
 
 Findings without a line anchor (cross-file findings, missing-spec findings, repo-wide rules) use the `anchorless` subcommand: `code_hash = sha256("<file_line>|<severity>|<root_cause_key>")`. These hashes change only when the finding's identifying tuple changes, so reuse semantics still work; `fixed` transitions for these findings depend on the finding no longer surfacing rather than on code-window divergence.

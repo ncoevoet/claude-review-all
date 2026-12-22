@@ -16,7 +16,7 @@ free text instead, the project profile every agent reads.
 corrects it. `collect` merges the slots, applies wontfix / snooze / rejection / reuse from
 state.json, dedupes, and writes one verifier batch per reviewer. `close` applies the verdicts,
 updates state.json and history.jsonl, and writes result.json (the report's content) and export.json
-(input of gate-verdict.py and export-findings.py). The lifecycle rules are in references/state-file.md.
+(input of gate-verdict.py and export-findings.py). A later `put` makes the steps after it run again. The lifecycle rules are in references/state-file.md.
 
 Exit: 0 done · 2 bad input · 3 returns are missing (re-spawn them, then --partial) · 4 extra votes to
 spawn, then call `close` again.
@@ -25,6 +25,7 @@ spawn, then call `close` again.
 import argparse
 import contextlib
 import datetime
+import difflib
 import glob
 import json
 import os
@@ -38,7 +39,7 @@ except ImportError:  # Windows: no advisory lock, writes stay atomic
     fcntl = None
 
 import plan as planning
-from common import (SCRIPTS_DIR, edited_since, file_digest, git, load_sibling, now_iso, read_content, read_json,
+from common import (edited_since, fs_path, git, load_sibling, now_iso, read_content, read_json,
                     unreviewed, write_atomic)
 
 hashing = load_sibling("code-hash.py")
@@ -56,6 +57,7 @@ OUTCOMES = ("applied", "manual", "skipped", "guardrail-blocked")
 KEEP_SCORE, APPENDIX_SCORE, GATE_SCORE = 75, 50, 90
 RECURRING_HEADS = 3
 ESCALATED = {"SUGGESTED": "DEBT", "DEBT": "IMPORTANT", "IMPORTANT": "CRITICAL"}
+PLACE_FIELDS = ("status", "severity", "file_line", "code_hash", "last_seen_at", "wontfix_reason")
 SECTIONS = (*(name.lower() for name in SEVERITIES), "unverified", "appendix")
 
 FINDING_REQUIRED = ("id", "root_cause_key", "severity", "confidence", "claim_class", "file", "line", "title",
@@ -66,7 +68,6 @@ VERDICT_REQUIRED = ("finding_id", "score", "verdict", "claim_class", "reason")
 VERDICT_OPTIONAL = ("root_cause_key", "needs_observation", "reread_evidence", "cross_confirmed_by")
 FENCE_RE = re.compile(r"\s*```\w*\n(.*)\n```\s*", re.S)
 VERIFY_SLOT_RE = re.compile(r"verify/(\w[\w.-]*)")
-PLACE_RE = re.compile(r"(.+):(\d+)(?:-\d+)?")
 MIGRATION = "snooze-v1"
 
 
@@ -185,6 +186,7 @@ def check_all(items, id_field, check):
     checked, problems, seen = [], [], set()
     for number, item in enumerate(items, 1):
         try:
+            json.dumps(item, ensure_ascii=False).encode("utf-8", "surrogateescape")  # raises for text no file can hold
             entry = check(item)
             if entry[id_field] in seen:
                 raise ValueError(f"`{id_field}` is used twice")
@@ -262,7 +264,7 @@ class Run:
 
     def sections(self):
         """Diff section of every reviewed file, read back from the slices."""
-        return {record["path"]: record["diff"] for path in sorted(glob.glob(self.path("slices", "*.diff")))
+        return {record["path"]: record["diff"] for path in sorted(glob.glob(os.path.join(glob.escape(self.dir), "slices", "*.diff")))
                 for record in planning.parse_diff(read_text(path))}
 
     def write_batch(self, name, axis, findings, sections):
@@ -291,20 +293,19 @@ class Run:
                   (self.path("verify", f"{name}.in.json"), "the findings to verify"),
                   (self.path("verify", f"{name}.diff"), "the diff of the files they are in")]
         listing = "\n".join(f"{n}. {path} — {what}" for n, (path, what) in enumerate(files, 1))
-        where = planning.tree_note(self.tree)
         return "\n".join([
             f"You verify the findings of reviewer {axis}. Repository: {self.root}", "",
             "Read these files completely, in this order. They are your instructions and your input:", "", listing, "",
-            *([where] if where else []),
+            planning.tree_note(self.tree),
             "Do the work yourself; do not spawn other agents. Change no file.", "",
             "Finish by submitting your verdicts, one per finding. The script checks them; when it rejects the array, "
             "correct it and submit again. Its one-line reply is your whole final message.", "",
-            f"python3 {SCRIPTS_DIR}/finalize.py put --run-dir {self.dir} --slot verify/{name} <<'JSON'",
+            planning.put_command(self.dir, f"verify/{name}"),
             "[ … ]", "JSON", ""])
 
     def drop_batches(self, keep):
         """Remove batches of an earlier collect that are not needed any more."""
-        for path in glob.glob(self.path("verify", "*.in.json")):
+        for path in glob.glob(os.path.join(glob.escape(self.dir), "verify", "*.in.json")):
             name = os.path.basename(path)[:-len(".in.json")]
             if name not in keep:
                 for leftover in (path, self.path("verify", f"{name}.json"), self.path("verify", f"{name}.diff")):
@@ -320,10 +321,10 @@ def read_text(path):
 # --- finding history -----------------------------------------------------------------------------
 
 @contextlib.contextmanager
-def locked(state_file):
-    """Sessions in several worktrees share one history: read, change and write under one lock."""
-    os.makedirs(os.path.dirname(state_file), exist_ok=True)
-    with open(state_file + ".lock", "w", encoding="utf-8") as fh:
+def locked(path):
+    """Read, change and write a file under one lock: sessions in several worktrees share one history."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "w", encoding="utf-8") as fh:
         if fcntl:
             fcntl.flock(fh, fcntl.LOCK_EX)
         yield
@@ -339,7 +340,7 @@ def load_state(path):
     if not isinstance(state, dict) or not isinstance(state.get("findings", {}), dict):
         raise Stop(2, f"{path} does not hold a finding history; nothing was changed")
     state.setdefault("findings", {})
-    state.setdefault("migrations", [])
+    state["migrations"] = state.get("migrations") or []
     return state
 
 
@@ -347,11 +348,11 @@ def entries_of(state):
     return {key: entry for key, entry in state["findings"].items() if isinstance(entry, dict)}
 
 
-def place(entry):
-    """(path, line or None) of a stored `file_line`; older entries hold ranges, or no line."""
-    text = str(entry.get("file_line") or "")
-    match = PLACE_RE.fullmatch(text)
-    return (match.group(1), int(match.group(2))) if match else (text, None)
+def entry_at(entries, key, **new):
+    """The entry of a key, created from `new` when there is none; a value that is no entry counts as none."""
+    if not isinstance(entries.get(key), dict):
+        entries[key] = new
+    return entries[key]
 
 
 def intact(run, key, entry):
@@ -359,11 +360,21 @@ def intact(run, key, entry):
     digest = entry.get("code_hash")
     if not digest:
         return None
-    path, line = place(entry)
+    path, line = planning.place(entry)
     if line is None:
         same = digest == hashing.anchorless(entry.get("file_line") or "", entry.get("severity"), key)
         return True if same else None
     return hashing.locate(run.lines_of(path), line, digest) is not None
+
+
+def covers(run, entry, finding):
+    """Was this entry decided on the code the finding is about? One key can name several places."""
+    path, line = planning.place(entry)
+    if line is None or finding["line"] is None:  # this hash holds the severity it was decided at
+        return line is finding["line"] and entry.get("code_hash") == hashing.anchorless(
+            file_line(finding), entry.get("severity"), finding["root_cause_key"])
+    spot = hashing.locate(run.lines_of(path), line, entry.get("code_hash")) if path == finding["file"] else None
+    return spot is not None and abs(spot - finding["line"]) <= hashing.CONTEXT_LINES
 
 
 def snoozed(entry):
@@ -393,7 +404,7 @@ def migrate_snoozes(state, path):
         if not key or not lifecycle.parse_iso(until):
             unread += 1
             continue
-        entry = state["findings"].setdefault(key, {})
+        entry = entry_at(state["findings"], key)
         entry |= {"status": "snoozed", "snoozed_until": until}
     if unread:
         return f"{path}: {unread} entries without a readable key and expiry; the file is kept"
@@ -438,6 +449,18 @@ def file_line(finding):
     return f"{finding['file']}:{finding['line']}" if finding["line"] else finding["file"]
 
 
+def is_milder(severity, other):
+    """Ranks two severities; one the script does not know ranks lowest."""
+    ranks = {name: rank for rank, name in enumerate(SEVERITIES)}
+    return ranks.get(severity, len(ranks)) > ranks.get(other, len(ranks))
+
+
+def at_severity(run, finding, severity):
+    """The finding with another severity, which is part of the hash of a finding without a line."""
+    finding = {**finding, "severity": severity}
+    return {**finding, "code_hash": code_hash(run, finding)}
+
+
 def code_hash(run, finding):
     if not run.has_code():
         return None
@@ -453,22 +476,29 @@ def adopt_key(finding, entries):
         return key
     category = key.split(":", 1)[0]
     same = [other for other, entry in entries.items()
-            if entry.get("code_hash") == finding["code_hash"] and place(entry)[0] == finding["file"]
-            and other.split(":", 1)[0] == category]
+            if other.split(":", 1)[0] == category and any(
+                one.get("code_hash") == finding["code_hash"] and planning.place(one)[0] == finding["file"]
+                for one in planning.decisions(entry))]
     return same[0] if len(same) == 1 else key
 
 
 def known_verdict(run, finding, entry):
     """What the history already says: a reason to drop the finding, `reuse`, or None (verify it)."""
-    status, unchanged = entry.get("status"), intact(run, finding["root_cause_key"], entry)
+    status, covered = entry.get("status"), covers(run, entry, finding)
+    accepted = [one for one in planning.decisions(entry) if one.get("status") == "wontfix" and covers(run, one, finding)]
     if snoozed(entry):
         return "snoozed"
-    if status == "wontfix" and unchanged:
+    if proven_by_gate(finding):
+        # A command that fails now outweighs an old refutation, and a dismissal of something milder.
+        harsh = [one for one in accepted if not is_milder(one.get("severity"), finding["severity"])]
+        return "wontfix" if harsh else None
+    if accepted:
         return "wontfix"
-    same_verifier = unchanged and entry.get("verifier_version") == run.plan["verifierVersion"]
+    same_verifier = covered and entry.get("verifier_version") == run.plan["verifierVersion"]
     if status == "rejected" and same_verifier and finding["severity"] != "CRITICAL":
         return "rejected"
-    if (status == "open" and same_verifier and entry.get("last_seen_sha") == run.plan["head"]
+    # The verdict depends on all the code reviewed with it, uncommitted code included: same run key only.
+    if (status == "open" and same_verifier and entry.get("run_key") == run.plan["key"]
             and entry.get("severity") == finding["severity"]
             and entry.get("score") is not None and entry.get("verdict") in ("keep", "appendix")):
         return "reuse"
@@ -524,7 +554,8 @@ def collect(run, partial):
         proven = next((f for f in group if proven_by_gate(f)), None)
         if proven:
             others = sorted({f["source_agent"] for f in group} - {GATES})
-            finding = {**proven, "confirmed_by": others, "corroborating_agents": finding["corroborating_agents"]}
+            finding = {**at_severity(run, proven, finding["severity"]), "confirmed_by": others,
+                       "corroborating_agents": finding["corroborating_agents"]}
             finding["automatic"] = {"score": GATE_SCORE, "verdict": "keep"}
         final.append(finding)
         if "automatic" not in finding and "reused" not in finding:
@@ -635,22 +666,30 @@ def edited_files(run):
     return set()
 
 
+def dismissals(entry):
+    """The `wontfix` decisions an entry holds, each with the place it was made for."""
+    return [{field: one[field] for field in PLACE_FIELDS if field in one} for one in planning.decisions(entry)
+            if one.get("status") == "wontfix"]
+
+
 def store(run, entries, finding):
     """Insert, refresh or reject the entry of one verified finding (state-file.md, rule 3)."""
     key, verdict, head = finding["root_cause_key"], finding["verdict"], run.plan["head"]
-    entry = entries.get(key)
-    status = entry.get("status") if entry else None
-    unchanged = bool(entry) and intact(run, key, entry)
-    if entry and (snoozed(entry) or (status == "wontfix" and unchanged)):
-        return  # dismissed by another session since `collect`
-    if verdict == "drop" and (status in ("wontfix", "snoozed") or (status == "rejected" and not unchanged)):
+    entry = entry_at(entries, key, first_seen_sha=head, snoozed_until=None)
+    status = entry.get("status")
+    if (snoozed(entry) or (status == "wontfix" and intact(run, key, entry))):
+        return  # dismissed by another session since `collect`, or for a place this finding is not about
+    if verdict == "drop" and (status in ("wontfix", "snoozed") or (
+            status == "rejected" and not covers(run, entry, finding))):
         return  # the dismissal of the other code stands, and must not come to cover this one
-    if entry is None:
-        entry = entries[key] = {"first_seen_sha": head, "snoozed_until": None}
+    if status == "wontfix":  # its code is not in this tree, but may be in the next one reviewed
+        entry["also"] = dismissals(entry)
+        entry.pop("wontfix_reason", None)
     entry |= {"status": "rejected" if verdict == "drop" else "open", "severity": finding["verified_severity"],
               "last_seen_sha": head, "last_seen_at": now_iso(), "file_line": file_line(finding),
               "code_hash": finding["code_hash"], "fix_commit_sha": None, "miss_count": 0,
-              "verifier_version": run.plan["verifierVersion"], "score": finding["score"], "verdict": verdict}
+              "verifier_version": run.plan["verifierVersion"], "score": finding["score"], "verdict": verdict,
+              "run_key": run.plan["key"]}
 
 
 def update_history(run, collected, findings, partial):
@@ -673,8 +712,11 @@ def update_history(run, collected, findings, partial):
             for f in findings if f["verdict"] in ("keep", "appendix"))
         if lines:
             os.makedirs(os.path.dirname(run.plan["historyFile"]), exist_ok=True)
-            with open(run.plan["historyFile"], "a", encoding="utf-8") as fh:
-                fh.write(lines)
+            with open(run.plan["historyFile"], "a+b") as fh:
+                if fh.seek(0, os.SEEK_END):  # a hand edit may have left the last line open
+                    fh.seek(-1, os.SEEK_END)
+                    lines = lines if fh.read(1) == b"\n" else "\n" + lines
+                fh.write(lines.encode("utf-8"))
     return counted, summary
 
 
@@ -689,7 +731,7 @@ def sweep(run, state, collected, findings, partial):
         return ancestors[sha]
 
     def in_scope(key, entry):
-        path = place(entry)[0]
+        path = planning.place(entry)[0]
         return not partial and path in reviewed and path not in edited and on_this_branch(entry.get("last_seen_sha"))
 
     for finding in findings:
@@ -698,7 +740,7 @@ def sweep(run, state, collected, findings, partial):
     entries = entries_of(state)
     raised = {f["root_cause_key"] for f in findings} | set(collected["cappedKeys"])
     seen = {key for key in raised & set(entries)
-            if entries[key].get("status") == "open" and place(entries[key])[0] not in edited}
+            if entries[key].get("status") == "open" and planning.place(entries[key])[0] not in edited}
     # Open entries only: a dismissal is compared with its code when it is used, so that one branch
     # cannot erase another's.
     changed = {key for key, entry in entries.items()
@@ -708,37 +750,114 @@ def sweep(run, state, collected, findings, partial):
     return {name: count for name, count in moves.items() if count}
 
 
+def unreviewed_files(run):
+    """Files of the target nobody reviewed as they are now: edited or added since the plan, or in conflict."""
+    try:
+        joined = planning.joined(run.plan)
+    except planning.PlanError as ex:
+        raise Stop(2, f"cannot tell whether the target is still the same: {ex}")
+    return sorted(edited_files(run) & set(run.plan["reviewed"]) | set(run.plan["unmerged"]) | set(joined))
+
+
+class Moves:
+    """Where the code the previous run reviewed is now. One key can name several places in a file."""
+
+    def __init__(self, run):
+        self.run, self.blocks = run, {}
+        self.before = read_json(os.path.join(run.plan["previousRun"], "reviewed.json"), {})
+
+    def unchanged(self, path):
+        """The runs of lines that are the same then and now: (0-based start then, start now, size)."""
+        if path not in self.blocks:
+            matcher = difflib.SequenceMatcher(None, self.before.get(path, []), self.run.lines_of(path))
+            self.blocks[path] = [block for block in matcher.get_matching_blocks() if block.size]
+        return self.blocks[path]
+
+    def span(self, old):
+        """The line `old` is on now, twice; for a line that was edited, the unchanged lines around it."""
+        line, blocks, now = old["line"], self.unchanged(old["file"]), self.run.lines_of(old["file"])
+        first = max((b.b + min(line - b.a, b.size) for b in blocks if b.a < line), default=0)
+        last = min((b.b + max(line - b.a, 1) for b in blocks if b.a + b.size >= line), default=len(now) + 1)
+        spot = hashing.locate(now, line, old["code_hash"]) if first != last else None  # moved as a whole
+        return (spot, spot) if spot else (first, last)
+
+    def same_place(self, old, new):
+        if old["line"] is None or new["line"] is None:
+            return covers(self.run, {"file_line": file_line(old), "code_hash": old["code_hash"],
+                                     "severity": old["verified_severity"]}, new)
+        first, last = self.span(old)
+        return old["file"] == new["file"] and (
+            first - hashing.CONTEXT_LINES <= new["line"] <= last + hashing.CONTEXT_LINES)
+
+    def untouched(self, new):
+        """Is this about lines the previous run saw as they are?"""
+        if new["line"] is None:
+            return False
+        start = max(0, new["line"] - 1 - hashing.CONTEXT_LINES)
+        end = min(len(self.run.lines_of(new["file"])), new["line"] + hashing.CONTEXT_LINES)
+        return any(b.b <= start and end <= b.b + b.size for b in self.unchanged(new["file"]))
+
+    def update(self, old):
+        """`old` at the line it is on now: a dismissal, and the next run, look for its code there."""
+        lines = self.run.lines_of(old["file"])
+        if old["line"] is None or not lines:
+            return old
+        first, last = self.span(old)
+        line = first if first == last else min(first + 1, len(lines))
+        return {**old, "line": line, "code_hash": hashing.window_hash(lines, line)}
+
+
 def carried_over(run, findings):
-    """Findings of the run this one follows that are not shown to be resolved, with the reason."""
+    """Findings of the run this one follows that are not shown to be resolved, with the reason.
+
+    One that was not fixed and is raised again, but milder, keeps its old severity: `findings`
+    is changed in place.
+    """
     if not run.plan["previousRun"]:
         return [], False
     previous = read_json(os.path.join(run.plan["previousRun"], "result.json"))
     if previous is None:
         raise Stop(2, f"{run.plan['previousRun']}/result.json is gone")
     snapshot = read_json(os.path.join(run.plan["previousRun"], "plan.json"))["snapshot"]
-    edited = set(edited_since(run.root, snapshot, unreviewed(run.plan["own"])))
-    main = {f["root_cause_key"] for f in findings if f["verdict"] == "keep"}
-    doubtful = [f for f in findings if f["verdict"] in ("appendix", "unverified")]
+    edited, moves = set(edited_since(run.root, snapshot, unreviewed(run.plan["own"]))), Moves(run)
+    unseen = edited_files(run) | set(run.plan["notReviewed"])
+    main = [n for n, f in enumerate(findings) if f["verdict"] == "keep"]
+    # `other` names no defect class: an optional remark under it is a different subject, not a failed fix.
+    doubtful = [f for f in findings if f["verdict"] in ("appendix", "unverified") and (
+        f["verified_severity"] in SEVERITIES[:3] or not f["root_cause_key"].startswith("other:"))]
     known = {f["root_cause_key"] for f in previous["findings"] + previous["carried"]}
     carried = []
     for old in [f for f in previous["findings"] if f["section"] in SECTIONS[:len(SEVERITIES)]] + previous["carried"]:
         key, outcome = old["root_cause_key"], old.get("outcome") or {}
-        if key in main or old.get("dismissed"):
+        if old.get("dismissed"):
             continue
-        again = next((f for f in doubtful if f["root_cause_key"] == key or (
+        fix = edited & {old["file"], *outcome.get("paths", [])}
+        same = next((n for n in main if findings[n]["root_cause_key"] == key and moves.same_place(old, findings[n])), None)
+        again = next((f for f in doubtful if (f["root_cause_key"] == key or (
             f["root_cause_key"] not in known and f["file"] == old["file"]
-            and f["root_cause_key"].split(":", 1)[0] == key.split(":", 1)[0])), None)
+            and f["root_cause_key"].split(":", 1)[0] == key.split(":", 1)[0]))
+            and (moves.same_place(old, f) or not moves.untouched(f))), None)
         if not outcome:
             reason = "no outcome recorded"
         elif outcome["status"] != "applied":
             reason = outcome["status"] + (f": {outcome['reason']}" if outcome.get("reason") else "")
-        elif not edited & {old["file"], *outcome.get("paths", [])}:
+        elif not fix:
             reason = "marked applied, but the file is as it was"
+        elif not fix - unseen and old["source_agent"] != GATES:  # the gate commands ran again on every edit
+            reason = "marked applied, but this run did not review the edit"
+        elif same is not None:
+            continue
         elif again:
             reason = f"raised again after the fix ({again['verdict']})"
         else:
             continue
-        carried.append({**{k: v for k, v in old.items() if k != "outcome"}, "carryReason": reason})
+        if same is not None:
+            now = findings[same]
+            if is_milder(now["severity"], old["verified_severity"]):
+                findings[same] = {**at_severity(run, now, old["verified_severity"]),
+                                  "verified_severity": old["verified_severity"]}
+            continue
+        carried.append({**{k: v for k, v in moves.update(old).items() if k != "outcome"}, "carryReason": reason})
     return carried, previous["partial"]
 
 
@@ -751,7 +870,10 @@ def apply_refused(run):
         return "the reviewed commit is not in this clone"
     if kind == "commit" and run.tree["sha"] != planning.head_commit(run.root):
         return "the reviewed range does not end at HEAD"
-    differing = [path for path, digest in run.plan["contentHashes"].items() if file_digest(run.root, path) != digest]
+    against = ["HEAD"] if kind == "commit" else []
+    listing = git(["--literal-pathspecs", "diff", "--name-only", "--no-renames", "-z", *against, "--",
+                   *run.plan["contentHashes"]], run.root) if run.plan["contentHashes"] else b""
+    differing = [fs_path(raw) for raw in listing.split(b"\0") if raw]
     return f"local edits that were not reviewed: {', '.join(differing[:5])}" if differing else None
 
 
@@ -791,7 +913,7 @@ def close(run, partial):
     result = {
         "version": 1, "runDir": run.dir, "target": run.plan["label"], "head": run.plan["head"],
         "previousRun": run.plan["previousRun"], "partial": bool(incomplete) or previous_partial,
-        "incomplete": incomplete, "resumed": [s["slot"] for s in run.plan["slots"] if s["status"] == "resumed"],
+        "incomplete": incomplete, "unreviewed": unreviewed_files(run), "resumed": [s["slot"] for s in run.plan["slots"] if s["status"] == "resumed"],
         "verifiedByOrchestrator": sorted(axis for axis, who in submitted.items() if who == "orchestrator"),
         "dropped": {**collected["dropped"], "refuted": sum(f["verdict"] == "drop" for f in findings)},
         "reused": sum("reused" in f for f in findings), "state": state, "applyRefused": refused,
@@ -799,15 +921,24 @@ def close(run, partial):
         "highestNumber": first + len(listed) - 1, "findings": listed, "carried": carried,
     }
     write_atomic(run.path("result.json"), result)
+    write_atomic(run.path("reviewed.json"), {path: run.lines_of(path) for path in sorted(
+        {f["file"] for f in listed + carried if f["file"]})})
     write_atomic(run.path("export.json"), [
         {**exporting.normalize({**f, "severity": f["verified_severity"]}), "confidence": f["score"]}
         for f in [f for f in listed if f["section"] in SECTIONS[:len(SEVERITIES)]] + carried])
     return {"result": run.path("result.json"), "export": run.path("export.json"),
-            **{key: result[key] for key in ("counts", "partial", "incomplete", "state", "applyRefused", "tally")},
+            **{key: result[key] for key in ("counts", "partial", "incomplete", "unreviewed", "state", "applyRefused", "tally")},
             "carried": len(carried)}
 
 
 # --- put and mark --------------------------------------------------------------------------------
+
+def outdated(run, *names):
+    """Remove what was computed without this return, so that no gate reads it as the result."""
+    for name in names:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(run.path(name))
+
 
 def put(run, slot, text, submitter):
     if slot == BRIEF:
@@ -820,6 +951,7 @@ def put(run, slot, text, submitter):
         findings = check_all(items, "id", lambda item: check_finding(item, run.root, slot == GATES))
         write_atomic(run.path("findings", f"{slot}.json"),
                      {"slot": slot, "submittedAt": now_iso(), "findings": findings})
+        outdated(run, "collected.json", "export.json")
         return {"slot": slot, "stored": len(findings), **{
             name.lower(): count for name in SEVERITIES
             if (count := sum(f["severity"] == name for f in findings))}}
@@ -831,6 +963,7 @@ def put(run, slot, text, submitter):
     verdicts = check_verdicts(items, batch["findings"])
     write_atomic(run.path("verify", f"{match.group(1)}.json"),
                  {"slot": slot, "submittedAt": now_iso(), "verifiedBy": submitter, "verdicts": verdicts})
+    outdated(run, "export.json")
     return {"slot": slot, "stored": len(verdicts), **{
         name: count for name in VERDICTS if (count := sum(v["verdict"] == name for v in verdicts))}}
 
@@ -839,13 +972,21 @@ def expiry(text):
     """ISO time of `30d` or of a date; it has to be in the future."""
     now = datetime.datetime.now(datetime.timezone.utc)
     days = re.fullmatch(r"(\d+)d", text or "")
-    until = now + datetime.timedelta(days=int(days.group(1))) if days else lifecycle.parse_iso(text)
+    try:
+        until = now + datetime.timedelta(days=int(days.group(1))) if days else lifecycle.parse_iso(text)
+    except OverflowError:
+        until = None
     if until is None or until <= now:
         raise Stop(2, "--until needs a future date (2027-01-31) or a number of days (30d)")
     return until.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def mark(run, args):
+    with locked(run.path("result.json")):
+        return record(run, args)
+
+
+def record(run, args):
     result = run.load("result.json")
     if result is None:
         raise Stop(2, "this run has no result.json: close it first")
@@ -875,9 +1016,16 @@ def dismiss(run, finding, args):
     until = expiry(args.until) if args.status == "snoozed" else None
     with locked(run.plan["stateFile"]):
         state = load_state(run.plan["stateFile"])
-        entry = state["findings"].setdefault(finding["root_cause_key"], {
-            "first_seen_sha": run.plan["head"], "fix_commit_sha": None, "miss_count": 0})
-        entry |= {"status": args.status, "snoozed_until": until, "severity": finding["verified_severity"],
+        entry = entry_at(state["findings"], finding["root_cause_key"],
+                         first_seen_sha=run.plan["head"], fix_commit_sha=None, miss_count=0)
+
+        def the_same(one):  # by its code too: a fix may have moved other code to this line since the review
+            return one.get("code_hash") == finding["code_hash"] and covers(run, one, finding)
+
+        kept = [one for one in dismissals(entry) if not the_same(one)]
+        if not the_same(entry):
+            entry.pop("wontfix_reason", None)
+        entry |= {"also": kept, "status": args.status, "snoozed_until": until, "severity": finding["verified_severity"],
                   "last_seen_sha": run.plan["head"], "last_seen_at": now_iso(), "file_line": file_line(finding),
                   "code_hash": finding["code_hash"], "score": finding["score"],
                   "verifier_version": run.plan["verifierVersion"]}

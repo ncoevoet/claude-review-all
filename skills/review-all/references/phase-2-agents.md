@@ -110,6 +110,7 @@ Rules:
 4. **Resumed counts as returned** in the Phase 2.75 completion gate, and the Phase 3 report names the resumed axes (`references/phase-3-report.md` → *Agents run*) — a reader must never mistake reused findings for a fresh pass.
 5. **Gate results never resume.** They need a command run in this session, so `plan.py` clears the `gates` slot and the brief.
 6. **Stale files are deleted, not kept.** `plan.py` removes run directories older than 7 days, except the current and the previous run. Force a full re-run by deleting the run directory.
+7. **One session per target and checkout.** Two sessions that review the same target in the same checkout at the same time share the run directory, and the later return of an axis replaces the earlier one. Use a worktree for the second.
 
 ## Chunking large slices
 
@@ -134,5 +135,5 @@ The scripts are how the review runs; without them it still runs, by hand and wit
 
 1. **Plan.** Every changed file is reviewable and every axis spawns, except those whose persona says to skip this diff. Apply `skipAgents`, `extraAgents`, and the chunk limits above. Gate commands come from the root toolchain of Step 0.0.
 2. **Prompt.** Paste the blocks in the canonical order of SKILL.md Phase 2: `REVIEW.md`, persona, `_shared.md`, rule packs, profile, gate failures, diff. Read each persona once. Replace `${quota.*}` with the config values (defaults `5` / `3` / `2`, `0` = no limit) and `${codegraphTools.X}` with the resolved tool names. Agents return their JSON array as their message.
-3. **Verify.** Group the findings by `root_cause_key` yourself, keep the best-evidenced one, apply the global caps, and spawn one verifier per source agent with `verifier.md`. Apply the score bands of `phase-2.5-verification.md`.
+3. **Verify.** Group the findings by `root_cause_key` yourself, keep the most severe one, apply the global caps, and spawn one verifier per source agent with `verifier.md`. Apply the score bands of `phase-2.5-verification.md`.
 4. **What is lost.** No resume, no finding history (dismissed findings come back, nothing is recorded), no export. Say so in the report's Summary. Gate mode stops with a message instead: its verdict needs `gate-verdict.py`.

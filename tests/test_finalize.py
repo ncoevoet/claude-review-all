@@ -1,6 +1,7 @@
 """Unit tests for skills/review-all/scripts/finalize.py: put, collect, close and mark."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -78,6 +79,24 @@ class TestPut(ReviewCase):
         self.put(self.run_dir, "01-standards", [finding(evidence=evidence)])
         with open(os.path.join(self.run_dir, "findings", "01-standards.json"), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["findings"][0]["evidence"], evidence)
+
+    def test_text_that_cannot_be_written_is_refused_at_once(self):
+        proc = self.submit(json.dumps([finding(symbol="\ud800")]))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("surrogate", proc.stderr)
+
+    def test_the_printed_command_works_from_a_path_with_special_characters(self):
+        odd = os.path.join(self.tmp, "it's [a] repo")
+        shutil.copytree(self.repo, odd)
+        report = self.plan("--", "HEAD", cwd=odd)
+        self.fill(report, a02=[finding()])
+        batch = self.ok("collect", report["runDir"])["batches"][0]
+        self.assertIn("src/a.py", self.plan_file(report, "verify/02-bugs-security.diff"))
+        for prompt, items in ((report["slots"][0]["prompt"], []), (batch["prompt"], [verdict("02-bugs-security:F1")])):
+            with open(prompt, encoding="utf-8") as fh:
+                command = next(line for line in fh if line.startswith("python3 ")).split(" <<")[0]
+            proc = subprocess.run(command, shell=True, input=json.dumps(items), capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_harmless_variations_are_normalised(self):
         self.put(self.run_dir, "01-standards", [finding(
@@ -167,6 +186,20 @@ class TestCollect(ReviewCase):
         self.assertIn("src/a.py", diff)
         self.assertNotIn("src/b.py", diff)
 
+    def test_duplicates_keep_the_highest_severity(self):
+        report, result = self.review(a02=[finding(severity="CRITICAL")],
+                                     a03=[finding(severity="SUGGESTED", evidence="much longer evidence")])
+        self.assertEqual([(f["severity"], f["source_agent"]) for f in result["findings"]], [("CRITICAL", "02-bugs-security")])
+        self.assertFalse(self.gate(report["runDir"])["pass"])
+        proof = {"command": "npm test", "exit": 1, "at": "2026-01-01T00:00:00Z"}
+        _, result = self.review(gates=[finding(severity="DEBT", provenance=proof)], a02=[finding(severity="CRITICAL")])
+        self.assertEqual([(f["severity"], f["source_agent"]) for f in result["findings"]], [("CRITICAL", "gates")])
+
+    def test_a_return_after_collect_needs_a_new_collect(self):
+        report, _ = self.collected(a02=[])
+        self.put(report["runDir"], "02-bugs-security", [finding(severity="CRITICAL")])
+        self.assertEqual(self.finalize("close", report["runDir"]).returncode, 2)
+
     def test_chunks_of_one_axis_share_a_batch(self):
         self.config(chunkMaxFiles=1)
         report = self.plan("--", "HEAD")
@@ -191,6 +224,41 @@ class TestCollect(ReviewCase):
         self.write("src/a.py", edited(10, 11))
         self.assertEqual(self.collected(a02=[finding()])[1]["dropped"]["wontfix"], 0)
 
+    def test_a_dismissal_covers_its_own_lines_only(self):
+        for status in ("wontfix", "rejected"):
+            for entry, raised in (
+                    ({}, finding(line=30)),
+                    ({"file_line": "src/a.py:500", "code_hash": self.hash_at("src/a.py", 500)}, finding(line=5)),
+                    ({"file_line": "src/a.py:500", "code_hash": self.hash_at("src/a.py", 500)}, finding(line=500)),
+                    ({"file_line": "src/a.py", "code_hash": finalize.hashing.anchorless("src/a.py", "IMPORTANT", KEY)},
+                     finding(line=5))):
+                with self.subTest(status, entry=entry, line=raised["line"]):
+                    self.seed(status=status, score=20, **entry)
+                    self.assertEqual(self.collected(a02=[raised])[1]["dropped"][status], 0)
+            self.seed(status=status, score=20)
+            self.assertEqual(self.collected(a02=[finding(line=12)])[1]["dropped"][status], 1, "same seven lines")
+            self.seed(status=status, score=20, file_line="src/a.py",
+                      code_hash=finalize.hashing.anchorless("src/a.py", "IMPORTANT", KEY))
+            for severity in ("IMPORTANT", "DEBT"):
+                raised = finding(line=None, severity=severity)
+                self.assertEqual(self.collected(a02=[raised])[1]["dropped"][status], 1, severity)
+
+    def test_a_dismissal_about_a_deleted_file_holds(self):
+        self.git("rm", "-q", "-f", "src/a.py")
+        self.write("src/a.py", "")
+        self.seed(status="wontfix", code_hash=finalize.hashing.window_hash([], 10))
+        os.unlink(os.path.join(self.repo, "src/a.py"))
+        self.assertEqual(self.collected(a02=[finding()])[1]["dropped"]["wontfix"], 1)
+
+    def test_history_does_not_hide_a_command_that_failed(self):
+        gate = finding("G1", provenance={"command": "tsc", "exit": 2, "at": "2026-01-01T00:00:00Z"})
+        self.seed(status="rejected", score=20)
+        self.assertEqual(self.collected(gates=[gate])[1]["automatic"], 1)
+        self.seed(status="wontfix")
+        self.assertEqual(self.collected(gates=[gate])[1]["dropped"]["wontfix"], 1, "accepted as it is")
+        self.seed(status="wontfix", severity="DEBT")
+        self.assertEqual(self.collected(gates=[gate])[1]["automatic"], 1, "accepted as DEBT, fails as IMPORTANT")
+
     def test_snooze_holds_until_its_date(self):
         self.seed(status="snoozed", snoozed_until="2999-01-01", code_hash=None)
         self.assertEqual(self.collected(a02=[finding()])[1]["dropped"]["snoozed"], 1)
@@ -204,14 +272,18 @@ class TestCollect(ReviewCase):
         self.seed(status="rejected", score=20, verifier_version=self.verifier_version() - 1)
         self.assertEqual(self.collected(a02=[finding()])[1]["dropped"]["rejected"], 0)
 
-    def test_an_open_verdict_is_reused_on_the_same_commit_only(self):
-        self.seed(score=88, verdict="keep")
+    def test_an_open_verdict_is_reused_by_the_same_review_only(self):
+        self.review(a02=[finding()], scores={"F1": 60})
+        stored = self.entry()
         done = self.collected(a02=[finding()])[1]
         self.assertEqual((done["reused"], done["batches"]), (1, []))
-        for change in ({"verdict": None}, {"last_seen_sha": "0" * 40}, {"severity": "DEBT"}, {"code_hash": None}):
+        for change in ({"verdict": None}, {"run_key": "0" * 64}, {"severity": "DEBT"}, {"code_hash": None}):
             with self.subTest(change):
-                self.seed(**{"score": 88, "verdict": "keep", **change})
+                self.seed(**{**stored, **change})
                 self.assertEqual(self.collected(a02=[finding()])[1]["reused"], 0)
+        self.seed(**stored)
+        self.write("src/b.py", edited(20))
+        self.assertEqual(self.collected(a02=[finding()])[1]["reused"], 0, "same commit, other uncommitted code")
 
     def test_a_renamed_symbol_still_meets_its_dismissal(self):
         self.seed(status="wontfix")
@@ -284,6 +356,25 @@ class TestClose(ReviewCase):
         report, _ = self.review(a02=[])
         self.plan("--", "HEAD")
         self.assertEqual(self.finalize("close", report["runDir"]).returncode, 2)
+        for name in ("result.json", "export.json"):
+            self.assertFalse(os.path.exists(os.path.join(report["runDir"], name)), "an older result must not pass a gate")
+
+    def test_a_verdict_after_close_needs_a_new_close(self):
+        report, _ = self.review(a02=[finding()], scores={"F1": 10})
+        self.put(report["runDir"], "verify/02-bugs-security", [verdict("02-bugs-security:F1")])
+        self.assertFalse(os.path.exists(os.path.join(report["runDir"], "export.json")))
+        self.ok("close", report["runDir"])
+        self.assertFalse(self.gate(report["runDir"])["pass"])
+
+    def test_reviewed_files_edited_meanwhile_fail_the_gate(self):
+        report, _ = self.collected(a02=[])
+        self.write("notes.txt", "not reviewed\n")
+        self.ok("close", report["runDir"])
+        self.assertTrue(self.gate(report["runDir"])["pass"])
+        self.write("src/a.py", edited(10, 11))
+        self.assertEqual(self.ok("close", report["runDir"])["unreviewed"], ["src/a.py"])
+        verdict_ = self.gate(report["runDir"])
+        self.assertEqual((verdict_["pass"], verdict_["action"]), (False, "rerun"))
 
     def test_extra_votes(self):
         self.config(verifierVotes=3)
@@ -379,6 +470,12 @@ class TestLifecycle(ReviewCase):
         _, result = self.review(a02=[finding()])
         self.assertEqual(result["dropped"]["wontfix"], 0)
 
+    def test_a_finding_elsewhere_does_not_replace_a_dismissal(self):
+        self.seed(status="wontfix")
+        before = self.entry()
+        _, result = self.review(a02=[finding(line=30)])
+        self.assertEqual(([f["line"] for f in result["findings"]], self.entry()), ([30], before))
+
     def test_a_rejection_is_stored_and_stays_with_its_code(self):
         self.review(a02=[finding()], scores={"F1": 10})
         self.assertEqual((self.entry()["status"], self.entry()["score"]), ("rejected", 10))
@@ -460,6 +557,20 @@ class TestLifecycle(ReviewCase):
         self.write("h.jsonl", "\n".join(["{broken", '{"summary": 1}', "3", json.dumps(lines[0])]))
         self.assertEqual(finalize.read_history(os.path.join(self.repo, "h.jsonl")), lines[:1])
 
+    def test_a_history_file_without_a_final_newline_stays_one_record_per_line(self):
+        self.write(".claude/review-all/history.jsonl", '{"root_cause_key": "k", "head": "h"}')
+        self.review(a02=[finding()])
+        history = finalize.read_history(os.path.join(self.repo, ".claude/review-all/history.jsonl"))
+        self.assertEqual([entry["root_cause_key"] for entry in history], ["k", KEY])
+
+    def test_a_linked_history_file_stays_a_link(self):
+        shared = os.path.join(self.tmp, "shared.json")
+        self.write(".claude/review-all/x", "")
+        os.symlink(shared, os.path.join(self.repo, ".claude/review-all/state.json"))
+        self.review(a02=[finding()])
+        self.assertTrue(os.path.islink(os.path.join(self.repo, ".claude/review-all/state.json")))
+        self.assertEqual(self.entry()["status"], "open")
+
     def test_legacy_snoozes_are_imported_once(self):
         legacy = os.path.join(self.repo, ".claude/review-all/snooze.json")
         self.write(".claude/review-all/snooze.json", json.dumps({KEY: {"until": "2999-01-01"}}))
@@ -489,6 +600,16 @@ class TestLifecycle(ReviewCase):
                          {key: odd[key] for key in odd if key not in ("a:x:2", "a:x:3")})
         self.assertEqual((state["a:x:2"]["status"], state["a:x:3"]["status"]), ("open", "open"))
 
+    def test_damaged_entries_do_not_stop_a_review(self):
+        for entry in ("text", {"status": "snoozed", "snoozed_until": 5}, {"status": "open", "file_line": 7, "code_hash": 5},
+                      {"status": "open", "file_line": "src/b.py:10", "miss_count": "x", "last_seen_sha": self.base,
+                       "code_hash": self.hash_at("src/b.py", 10), "last_seen_at": 5}):
+            for key in (KEY, "k:src/b.py:s"):
+                with self.subTest(entry, key=key):
+                    self.write(".claude/review-all/state.json", json.dumps({"findings": {key: entry}, "migrations": None}))
+                    self.review(a02=[finding()])
+                    self.assertEqual(self.entry()["status"], "open")
+
     def test_concurrent_closes_lose_nothing(self):
         linked = []
         for n in range(4):
@@ -505,6 +626,145 @@ class TestLifecycle(ReviewCase):
         self.assertEqual(sorted(self.state()), [f"missing-null-check:src/a.py:s{n}" for n in range(4)])
 
 
+class TestSeveralPlaces(ReviewCase):
+    """One key, several places in the file: what is known about one of them stays its own."""
+
+    def places(self):
+        entry = self.entry()
+        return {one["file_line"]: (one["status"], one.get("wontfix_reason")) for one in [entry, *entry.get("also", [])]}
+
+    def dismiss(self, line, *reason):
+        report, _ = self.review(a02=[finding(line=line)])
+        self.ok("mark", report["runDir"], "--id", "F1", "--status", "wontfix", *reason)
+
+    def test_a_dismissal_outlives_a_run_that_does_not_hold_its_code(self):
+        self.write("src/a.py", edited(25))
+        self.git("add", "src/a.py")
+        self.write("src/a.py", edited(5, 25))
+        self.dismiss(5)
+        self.review("--", "--cached", a02=[finding(line=25)])
+        self.assertEqual({place: status for place, (status, _) in self.places().items()},
+                         {"src/a.py:25": "open", "src/a.py:5": "wontfix"})
+        self.write("src/b.py", edited(3))
+        _, result = self.review(a02=[finding(line=5)])
+        self.assertEqual((result["dropped"]["wontfix"], result["findings"]), (1, []))
+
+    def test_a_dismissal_whose_code_is_gone_is_not_told_to_the_agents(self):
+        self.dismiss(10)
+        self.assertEqual(self.plan("--", "HEAD")["dismissed"], 1)
+        self.write("src/a.py", edited(9, 10))
+        self.assertEqual(self.plan("--", "HEAD")["dismissed"], 0)
+
+    def test_a_second_dismissal_after_the_lines_moved(self):
+        self.write("src/a.py", edited(5, 25))
+        self.dismiss(5, "--reason", "legacy")
+        self.write("src/b.py", edited(3))
+        report, _ = self.review(a02=[finding(line=25)])
+        self.write("src/a.py", "new\n" * 20 + edited(5, 25))  # a fix elsewhere in the file, before the answer
+        self.ok("mark", report["runDir"], "--id", "F1", "--status", "wontfix")
+        self.assertEqual(self.places(), {"src/a.py:5": ("wontfix", "legacy"), "src/a.py:25": ("wontfix", None)})
+
+    def test_a_doubt_about_code_the_fix_did_not_touch_is_another_finding(self):
+        # The fix inserts six lines after line 6 and changes line 16, now 22. Line 25, now 31, is as it was.
+        for line, again in ((11, True), (22, True), (31, False)):
+            with self.subTest(line):
+                self.write("src/a.py", edited(5, 25))
+                report, _ = self.review(a02=[finding(line=5)])
+                self.write("src/a.py", edited(5, 16, 25).replace("line 7\n", "guard\n" * 6 + "line 7\n"))
+                self.ok("mark", report["runDir"], "--id", "F1", "--outcome", "applied")
+                _, result = self.review("--follow-up", report["runDir"], a02=[finding("X", line=line)], scores={"X": 60})
+                self.assertEqual([c["id"] for c in result["carried"]], ["F1"] if again else [])
+
+    def test_an_open_finding_that_moved_is_not_replaced_by_one_at_its_old_line(self):
+        report, _ = self.review(a02=[finding(severity="CRITICAL")])
+        self.ok("mark", report["runDir"], "--id", "F1", "--outcome", "manual")
+        self.write("src/a.py", "new\n" * 15 + edited(10, 12))
+        _, result = self.review("--follow-up", report["runDir"], a02=[finding("N", severity="DEBT")])
+        self.assertEqual([(f["id"], f["line"], f["verified_severity"]) for f in result["findings"] + result["carried"]],
+                         [("F2", 10, "DEBT"), ("F1", 25, "CRITICAL")])
+
+    def test_a_carried_finding_is_dismissed_where_it_is_now(self):
+        report, _ = self.review(a02=[finding()])
+        self.ok("mark", report["runDir"], "--id", "F1", "--outcome", "manual")
+        self.write("src/a.py", "new\n" * 15 + edited(10, 12))
+        after, _ = self.review("--follow-up", report["runDir"])
+        self.ok("mark", after["runDir"], "--id", "F1", "--status", "wontfix")
+        _, result = self.review(a02=[finding(line=25)])
+        self.assertEqual((result["dropped"]["wontfix"], result["findings"]), (1, []))
+
+
+class TestTargetDuringTheReview(ReviewCase):
+    """A file that joins the target while the agents run was reviewed by nobody."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit({"src/d.py": SOURCE, "package-lock.json": "{}\n"})
+
+    def verdict_after(self, change, *target):
+        self.git("reset", "-q", "--hard")
+        self.write("src/a.py", edited(10))
+        self.git("add", "src/a.py")
+        self.write("src/new.py", SOURCE)
+        report = self.plan(*target)
+        self.fill(report)
+        self.ok("collect", report["runDir"])
+        change()
+        self.ok("close", report["runDir"])
+        gate = self.gate(report["runDir"])
+        return gate["action"], gate["unreviewed"]
+
+    def test_a_file_staged_meanwhile(self):
+        self.assertEqual(self.verdict_after(lambda: self.git("add", "src/new.py"), "--", "--cached"),
+                         ("rerun", ["src/new.py"]))
+
+    def test_a_clean_file_edited_meanwhile(self):
+        self.assertEqual(self.verdict_after(lambda: self.write("src/d.py", edited(5)), "--", "HEAD"),
+                         ("rerun", ["src/d.py"]))
+
+    def test_an_edit_outside_the_target_changes_nothing(self):
+        def edit():
+            self.write("src/d.py", edited(5))
+            self.write("package-lock.json", "{ }\n")
+        for target in (("--", "--cached"), ("--paths", "src/a.py", "--", "HEAD"), ("--exclude", "src/d", "--", "HEAD"),
+                       ("--", "HEAD", "--", "src/a.py")):
+            with self.subTest(target):
+                self.assertEqual(self.verdict_after(edit, *target), ("none", []))
+
+    def test_a_file_staged_before_or_during_the_follow_up(self):
+        for target in (("--", "HEAD"), ("--", "--cached")):
+            with self.subTest(target):
+                self.git("reset", "-q", "--hard")
+                self.write("src/a.py", edited(10))
+                self.git("add", "src/a.py")
+                for name in ("src/before.py", "src/during.py"):
+                    self.write(name, SOURCE)
+                report, _ = self.review(*target, a02=[finding()])
+                self.git("add", "src/before.py")
+                self.write("src/a.py", edited(10, 11))
+                self.ok("mark", report["runDir"], "--id", "F1", "--outcome", "applied")
+                after = self.plan("--follow-up", report["runDir"])
+                self.assertEqual(sorted(self.plan_file(after)["contentHashes"]), ["src/a.py", "src/before.py"])
+                self.fill(after)
+                self.ok("collect", after["runDir"])
+                self.git("add", "src/during.py")
+                self.ok("close", after["runDir"])
+                self.assertEqual(self.gate(after["runDir"])["unreviewed"], ["src/during.py"])
+
+    def test_a_new_file_that_was_reviewed_can_be_staged(self):
+        self.assertEqual(self.verdict_after(lambda: self.git("add", "src/new.py"), "--untracked", "--", "HEAD"),
+                         ("none", []))
+
+    def test_a_finding_history_kept_in_git_is_not_part_of_the_target(self):
+        self.write(".claude/review-all/state.json", json.dumps({"version": 1, "migrations": [], "findings": {}}))
+        self.git("add", "-f", ".claude/review-all/state.json")
+        self.git("commit", "-q", "-m", "history")
+        self.assertEqual(self.verdict_after(lambda: None, "--", "HEAD"), ("none", []))
+
+    def test_a_generated_file_changed_by_a_gate_command_is_not_part_of_the_target(self):
+        self.assertEqual(self.verdict_after(lambda: self.write("package-lock.json", "{ }\n"), "--", "HEAD"),
+                         ("none", []))
+
+
 class TestMark(ReviewCase):
     def test_dismissals_reach_the_next_review(self):
         report, _ = self.review(a02=[finding("F1"), finding("F2", symbol="x")])
@@ -517,6 +777,23 @@ class TestMark(ReviewCase):
         dropped = self.ok("collect", again["runDir"])["dropped"]
         self.assertEqual((dropped["wontfix"], dropped["snoozed"]), (1, 1))
 
+    def test_one_key_dismissed_at_two_places(self):
+        self.write("src/a.py", edited(5, 25))
+        for number, line in enumerate((5, 25), 1):
+            self.write("src/b.py", edited(number))
+            report, _ = self.review(a02=[finding(line=line)])
+            self.ok("mark", report["runDir"], "--id", "F1", "--status", "wontfix", "--reason", f"at {line}")
+        self.write("src/b.py", edited(3))
+        for line, renamed in ((5, "load"), (25, "load"), (5, "Loader.load")):
+            with self.subTest(line=line, symbol=renamed):
+                raised = finding(line=line, symbol=renamed)
+                self.assertEqual(self.collected(a02=[raised])[1]["dropped"]["wontfix"], 1)
+        self.assertEqual(self.plan("--", "HEAD")["dismissed"], 2)
+        self.assertEqual(self.collected(a02=[finding(line=15)])[1]["dropped"]["wontfix"], 0, "a third place")
+        self.write("src/a.py", edited(5, 6, 25))
+        self.assertEqual(self.collected(a02=[finding(line=5)])[1]["dropped"]["wontfix"], 0, "its code changed")
+        self.assertEqual(self.collected(a02=[finding(line=25)])[1]["dropped"]["wontfix"], 1, "this one did not")
+
     def test_a_dismissal_covers_the_code_that_was_reviewed(self):
         report, result = self.review(a02=[finding()])
         self.write("src/a.py", edited(10, 11))
@@ -528,6 +805,7 @@ class TestMark(ReviewCase):
         report, _ = self.review(a02=[finding()])
         for args in (("--id", "F9", "--status", "wontfix"), ("--id", "F1", "--status", "snoozed"),
                      ("--id", "F1", "--status", "snoozed", "--until", "2001-01-01"),
+                     ("--id", "F1", "--status", "snoozed", "--until", "99999999999d"),
                      ("--id", "F1", "--status", "snoozed", "--until", "soon"), ("--id", "F1")):
             with self.subTest(args):
                 self.assertEqual(self.finalize("mark", report["runDir"], *args).returncode, 2)
@@ -544,6 +822,15 @@ class TestMark(ReviewCase):
         self.ok("mark", run_dir, "--id", "F1", "--outcome", "manual", "--reason", "cross-file")
         outcome = self.plan_file(report, "result.json")["findings"][0]["outcome"]
         self.assertEqual((outcome["status"], outcome["reason"]), ("manual", "cross-file"))
+
+
+    def test_parallel_marks_lose_nothing(self):
+        report, _ = self.review(a02=[finding(f"F{n}", symbol=f"s{n}") for n in range(12)])
+        running = [subprocess.Popen([sys.executable, os.path.join(SCRIPTS, "finalize.py"), "mark", "--run-dir",
+                                     report["runDir"], "--id", f"F{n}", "--outcome", "manual"], cwd=self.repo, env=ENV,
+                                    stdout=subprocess.DEVNULL) for n in range(1, 13)]
+        self.assertEqual([proc.wait(60) for proc in running], [0] * 12)
+        self.assertTrue(all("outcome" in f for f in self.plan_file(report, "result.json")["findings"]))
 
 
 class TestFollowUp(ReviewCase):
@@ -578,6 +865,60 @@ class TestFollowUp(ReviewCase):
         self.write("src/a.py", edited(10, 11, 13))
         _, carried, _ = self.follow(a02=[finding("F1", symbol="renamed", line=11)], scores={"F1": 60})
         self.assertEqual(carried["F1"], "raised again after the fix (appendix)")
+
+    def test_the_catch_all_category_does_not_tie_an_optional_doubt_to_a_fixed_finding(self):
+        def other(symbol="load", **fields):
+            return finding(root_cause_key=f"other:src/a.py:{symbol}", **fields)
+
+        first, _ = self.review(a02=[other()])
+        self.write("src/a.py", edited(10, 11, 12))
+        self.mark("F1", "applied", run=first)
+        for change, (doubt, reason) in enumerate((
+                (other(line=11, severity="QUESTION"), None),
+                (other("fresh", line=11, severity="SUGGESTED"), None),
+                (other(line=11, severity="DEBT"), "raised again after the fix (appendix)"),
+                (other("fresh", line=11, severity="IMPORTANT"), "raised again after the fix (appendix)"))):
+            with self.subTest(doubt["root_cause_key"] + " " + doubt["severity"]):
+                self.write("src/a.py", edited(10, 11, 13 + change))
+                report, result = self.review("--follow-up", first["runDir"], a02=[doubt], scores={"F1": 60})
+                self.assertEqual([f["carryReason"] for f in result["carried"]], [reason] if reason else [])
+                self.assertEqual(self.gate(report["runDir"])["pass"], reason is None)
+
+    def test_the_same_key_at_another_place_does_not_stand_in_for_an_open_finding(self):
+        self.write("src/a.py", edited(5, 25))
+        first, _ = self.review(a02=[finding("F1", line=5, severity="CRITICAL")])
+        self.mark("F1", "manual", "--reason", "needs a new file", run=first)
+        self.write("src/a.py", edited(5, 15, 25))
+        second, carried, result = self.follow(first, a02=[finding("N", line=25)])
+        self.assertEqual((carried, [f["id"] for f in result["findings"]]), ({"F1": "manual: needs a new file"}, ["F2"]))
+        self.write("src/a.py", edited(5, 15, 25, 26))
+        self.mark("F2", "applied", run=second)
+        third, carried, _ = self.follow(second)
+        self.assertEqual((list(carried), self.gate(third["runDir"])["pass"]), (["F1"], False))
+
+    def test_a_resolved_conflict_is_reviewed_though_its_text_is_the_same(self):
+        self.commit({"src/c.py": SOURCE})
+        self.git("checkout", "-q", "-b", "other")
+        self.commit({"src/c.py": edited(3)})
+        self.git("checkout", "-q", "main")
+        self.commit({"src/c.py": SOURCE.replace("line 3\n", "ours\n")})
+        subprocess.run(["git", "merge", "-q", "other"], cwd=self.repo, env=ENV, capture_output=True)
+        self.write("src/c.py", edited(3, 4))
+        self.git("add", "src/a.py")
+        first, result = self.review("--", "--cached", a02=[finding()])
+        self.assertEqual(result["unreviewed"], ["src/c.py"])
+        self.write("src/a.py", edited(10, 11, 12))
+        self.mark("F1", "applied", run=first)
+        self.git("add", "src/c.py")
+        report, _, _ = self.follow(first)
+        self.assertEqual(sorted(self.plan_file(report)["contentHashes"]), ["src/a.py", "src/c.py"])
+
+    def test_a_return_after_close_has_to_be_closed_before_a_follow_up(self):
+        self.put(self.first["runDir"], "03-dry-smells", [finding("LATE", path="src/b.py", severity="CRITICAL")])
+        self.mark("F1", "applied")
+        proc = self.plan_raw("--follow-up", self.first["runDir"])
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertIn("close", proc.stderr)
 
     def test_a_fix_undone_after_it_was_marked_stays(self):
         self.mark("F1", "applied")
@@ -623,6 +964,43 @@ class TestFollowUp(ReviewCase):
         self.follow()
         self.assertTrue(os.path.exists(os.path.join(self.first["runDir"], "result.json")))
 
+    def test_an_open_finding_raised_again_keeps_the_higher_severity(self):
+        for outcome in (None, "manual"):
+            with self.subTest(outcome):
+                if outcome:
+                    self.mark("F1", outcome)
+                _, _, result = self.follow(a02=[finding("F1", severity="SUGGESTED")])
+                self.assertEqual([(f["root_cause_key"], f["verified_severity"]) for f in result["findings"]],
+                                 [(KEY, "IMPORTANT")])
+        self.mark("F1", "applied")
+        self.assertEqual([f["severity"] for f in self.follow(a02=[finding("F1", severity="SUGGESTED")])[2]["findings"]],
+                         ["SUGGESTED"], "the fix left something smaller")
+
+    def test_a_fix_no_reviewer_saw_does_not_resolve(self):
+        self.mark("F1", "applied")
+        report = self.plan("--follow-up", self.first["runDir"])
+        self.write("src/b.py", edited(10, 11))
+        self.mark("F2", "applied")
+        self.fill(report)
+        self.ok("collect", report["runDir"])
+        self.ok("close", report["runDir"])
+        carried = {f["id"]: f["carryReason"] for f in self.plan_file(report, "result.json")["carried"]}
+        self.assertEqual(carried, {"F2": "marked applied, but this run did not review the edit"})
+
+    def test_a_follow_up_reviews_what_the_first_scope_let_in(self):
+        self.commit({"vendor/lib.py": SOURCE})
+        self.write("vendor/lib.py", edited())
+        first, _ = self.review("--paths", "vendor/", "--", "HEAD", a02=[finding(path="vendor/lib.py")])
+        self.write("vendor/lib.py", edited(10, 11))
+        self.write("src/b.py", edited(10, 11))
+        report = self.plan("--follow-up", first["runDir"])
+        self.assertEqual(sorted(json.loads(json.dumps(self.plan_file(report)["contentHashes"]))),
+                         ["src/b.py", "vendor/lib.py"])
+        self.write("generated/x.min.js", "x\n")
+        self.mark("F1", "applied", "--path", "generated/x.min.js", run=first)
+        self.write("vendor/lib.py", edited())
+        self.assertEqual(self.follow(first)[1], {"F1": "marked applied, but this run did not review the edit"})
+
     def test_a_partial_first_run_stays_partial(self):
         path = os.path.join(self.first["runDir"], "result.json")
         with open(path) as fh:
@@ -644,6 +1022,16 @@ class TestApplyRefused(ReviewCase):
         self.assertIsNone(self.reason("--", "HEAD~1..HEAD"))
         self.write("src/other.py", "unrelated\n")
         self.assertIsNone(self.reason("--", "HEAD~1..HEAD"))
+
+    def test_line_endings_git_converts_are_no_edit(self):
+        self.commit({".gitattributes": "*.py text eol=crlf\n"})
+        self.write("src/a.py", edited().replace("\n", "\r\n"))
+        self.git("add", "src/a.py")
+        self.assertIsNone(self.reason("--", "--cached"))
+        report, _ = self.review("--", "HEAD", a02=[finding()])
+        self.ok("mark", report["runDir"], "--id", "F1", "--status", "wontfix")
+        _, result = self.review("--", "--cached", a02=[finding()])
+        self.assertEqual((result["dropped"]["wontfix"], result["findings"]), (1, []))
 
     def test_other_content_is_not(self):
         self.git("add", "src/a.py")

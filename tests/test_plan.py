@@ -4,8 +4,9 @@ import os
 import subprocess
 import time
 import unittest
+from unittest import mock
 
-from run_case import ENV, SOURCE, RunCase, finding
+from run_case import ENV, SOURCE, RunCase, finding, finalize
 
 
 def edited(line=10, source=SOURCE):
@@ -74,6 +75,13 @@ class TestTarget(RunCase):
         self.assertNotIn("line 20 changed", self.plan_file(report, "slices/01-standards.diff"))
         self.assertIn("git show :<path>", self.plan_file(report, "spawn/01-standards.md"))
 
+    def test_a_worktree_target_puts_the_index_out_of_scope(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", edited())
+        self.git("add", "src/a.py")
+        report = self.plan("--", "HEAD")
+        self.assertIn("The reviewed code is the working tree", self.plan_file(report, "spawn/01-standards.md"))
+
     def test_since_a_commit_takes_commits_index_and_working_tree(self):
         since = self.commit({"a.py": SOURCE, "b.py": SOURCE, "c.py": SOURCE, "d.py": SOURCE})
         self.commit({"a.py": edited()})
@@ -110,6 +118,13 @@ class TestTarget(RunCase):
         self.assertEqual((with_tree["tree"], with_tree["head"]), ("commit", tip))
         self.assertEqual(self.plan_raw("--diff-file", "-", "--tree", "0" * 40, stdin=diff).returncode, 2)
 
+    def test_the_default_target_of_a_repository_without_commits(self):
+        self.write("a.py", SOURCE)
+        self.write("b.py", SOURCE)
+        self.git("add", "a.py")
+        report = self.plan("--untracked", "--", "HEAD")
+        self.assertEqual((report["target"], report["counts"]["reviewable"]), ("HEAD", 2))
+
     def test_first_commit_of_a_repository(self):
         self.write("src/a.py", "x\n")
         self.git("add", "src/a.py")
@@ -141,6 +156,52 @@ class TestTarget(RunCase):
         self.assertIn("nothing to review", " ".join(report["warnings"]))
         self.assertFalse(os.path.exists(os.path.join(self.repo, ".claude")))
 
+    def test_a_scope_that_matches_nothing_is_an_error_not_an_empty_review(self):
+        self.commit({"app/web/a.py": SOURCE, "lib/b.py": SOURCE})
+        self.write("app/web/a.py", SOURCE + "x\n")
+        for args in (("--paths", "ap/", "--", "HEAD"), ("--paths", "app/,web/", "--", "HEAD"),
+                     ("--", "HEAD", "--", "ap/")):
+            with self.subTest(args):
+                proc = self.plan_raw(*args)
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertIn("matches nothing", proc.stderr)
+        for args in (("--paths", "lib/", "--", "HEAD"), ("--", "HEAD", "--", "lib/")):
+            with self.subTest(args):
+                self.assertIsNone(self.plan(*args)["runDir"])
+        self.assertIn("1 changed file", " ".join(self.plan("--paths", "lib/", "--", "HEAD")["warnings"]))
+
+    def test_a_path_among_the_revisions_is_refused(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", SOURCE + "more\n")
+        proc = self.plan_raw("--", "HEAD", "src/a.py")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("src/a.py is not a revision", proc.stderr)
+
+    def test_a_path_is_read_whatever_its_spelling(self):
+        self.commit({"src/a.py": SOURCE, "lib/b.py": SOURCE, "package-lock.json": "{}\n"})
+        self.write("src/a.py", SOURCE + "x\n")
+        self.write("lib/b.py", SOURCE + "x\n")
+        self.write("package-lock.json", "{ }\n")
+        for prefix in ("src", "./src/", "src//", "src/../src", " src", self.repo + "/src", "src/a.py"):
+            with self.subTest(prefix):
+                self.assertEqual(self.paths(self.plan("--paths", prefix, "--", "HEAD")), [["M", "src/a.py"]])
+                self.assertEqual(self.plan("--exclude", prefix, "--", "HEAD")["counts"]["reviewable"], 1)
+        for prefix in (".", "./", self.repo):
+            with self.subTest(prefix):
+                self.assertEqual(self.plan("--paths", prefix, "--", "HEAD")["counts"]["reviewable"], 2)
+        self.write("src/new.py", "x\n")
+        for args in (("--paths", ".."), ("--paths", self.tmp), ("--exclude", "."), ("--paths", "src/new.py")):
+            with self.subTest(args):
+                self.assertEqual(self.plan_raw(*args, "--", "HEAD").returncode, 2)
+
+    def test_a_new_file_named_by_the_scope_is_reviewed_though_generated(self):
+        self.commit({"a.py": SOURCE})
+        self.write("vendor/new.py", SOURCE)
+        self.assertEqual(self.plan("--untracked", "--", "HEAD")["counts"]["reviewable"], 0)
+        report = self.plan("--untracked", "--paths", "vendor/", "--", "HEAD")
+        self.assertEqual(report["counts"]["reviewable"], 1)
+        self.assertIn("+line 30", self.plan_file(report, "slices/01-standards.diff"))
+
     def test_unresolved_conflict_is_reported(self):
         self.commit({"src/a.py": "x\n"})
         self.git("checkout", "-q", "-b", "topic")
@@ -148,7 +209,9 @@ class TestTarget(RunCase):
         self.git("checkout", "-q", "main")
         self.commit({"src/a.py": "main\n"})
         subprocess.run(["git", "merge", "topic"], cwd=self.repo, env=ENV, capture_output=True)
-        self.assertIn("src/a.py", " ".join(self.plan("--", "--cached")["warnings"]))
+        proc = self.plan_raw("--", "--cached")
+        self.assertEqual(proc.returncode, 2, "nothing was reviewed: an empty review would pass a gate")
+        self.assertIn("unresolved merge conflict, no diff to review: src/a.py", proc.stderr)
         self.assertEqual(self.paths(self.plan("--")), [["M", "src/a.py"]])
 
     def test_bad_input_exits_2(self):
@@ -354,6 +417,20 @@ class TestResume(RunCase):
         self.plan("--", "HEAD")
         self.assertEqual([os.path.exists(p) for p in (old, legacy, recent, foreign, self.first["runDir"])],
                          [False, False, True, True, True])
+
+    def test_pruning_leaves_files_that_are_not_ours(self):
+        self.config(checkpointDir="fixtures")
+        self.commit({"src/a.py": SOURCE, "fixtures/01-users.json": "{}", "fixtures/0123456789abcdef/x.json": "{}"})
+        for name in ("01-users.json", "0123456789abcdef"):
+            os.utime(os.path.join(self.repo, "fixtures", name), (0, 0))
+        self.write("src/a.py", SOURCE + "x\n")
+        self.plan("--", "HEAD")
+        self.assertTrue(os.path.exists(os.path.join(self.repo, "fixtures/01-users.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.repo, "fixtures/0123456789abcdef/x.json")))
+
+    def test_a_directory_pruned_by_another_plan_is_no_error(self):
+        with mock.patch.object(finalize.planning.os, "listdir", return_value=["0123456789abcdef", "01-x.json"]):
+            finalize.planning.prune(os.path.join(self.repo, "gone"), set(), True)
 
     def test_output_is_ignored_by_git(self):
         self.assertEqual(self.git("status", "--porcelain"), "M src/a.py")

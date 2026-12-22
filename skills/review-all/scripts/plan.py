@@ -27,9 +27,11 @@ stdout: one JSON object. Exit 0 (an empty target included, `runDir` null), 2 on 
 """
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -43,6 +45,7 @@ from workspaces import Workspaces
 selection = load_sibling("select-files.py")
 spawning = load_sibling("select-agents.py")
 ordering = load_sibling("agent-order.py")
+hashing = load_sibling("code-hash.py")
 
 CONFIG_FILE = ".claude/review-all.json"
 OUTPUT_DIR = ".claude/review-all"
@@ -67,6 +70,7 @@ DEFAULT_AXIS_MODEL, DEFAULT_AXIS_EFFORT = "sonnet", "high"
 MIN_FILES_TO_REORDER = 3
 DIGEST_LIMIT = 30
 PRUNE_DAYS = 7
+PLACE_RE = re.compile(r"(.+):(\d+)(?:-\d+)?")
 RUN_DIR_RE = re.compile(r"^[0-9a-f]{16}$")
 OLD_CHECKPOINT_RE = re.compile(r"^\d\d-[a-z0-9-]+\.json$")
 
@@ -236,7 +240,7 @@ def git_records(diff_args, cwd):
     return records, sorted(without_diff)
 
 
-def untracked_records(root, skip, max_bytes, exclude, rules, only=None):
+def untracked_records(root, skip, max_bytes, exclude, include, exclude_rules, secret_rules, only=None):
     """New files git does not know yet. Content is read only for those that can be reviewed."""
     records, warnings = [], []
     listing = git_or_fail(["ls-files", "--others", "--exclude-standard", "-z"], root)
@@ -250,8 +254,9 @@ def untracked_records(root, skip, max_bytes, exclude, rules, only=None):
         size = os.lstat(full).st_size
         record = {"path": path, "status": "A", "insertions": 0, "deletions": 0, "bytes": size, "diff": None}
         # Same tests as select(), which will give the reason: nothing to read for these.
-        unread = (size > max_bytes or selection.match_prefix(exclude, path)
-                  or any(selection.first_match(rule, path) for rule in rules))
+        generated = selection.first_match(exclude_rules, path) and not selection.match_prefix(include, path)
+        unread = (size > max_bytes or selection.match_prefix(exclude, path) or generated
+                  or selection.first_match(secret_rules, path))
         if not unread:
             proc = git_no_index(root, path)
             if proc is None:
@@ -280,7 +285,7 @@ def empty_tree(root):
     return git(["hash-object", "-t", "tree", os.devnull], root).decode().strip()
 
 
-def git_target(root, start, diff_args):
+def git_target(root, start, diff_args, label):
     """Where the two sides of `git diff <diff_args>` are: base commit, reviewed commit, content source."""
     cut = diff_args.index("--") if "--" in diff_args else len(diff_args)
     options = [arg for arg in diff_args[:cut] if arg.startswith("-")]
@@ -289,6 +294,9 @@ def git_target(root, start, diff_args):
         raise PlanError(f"unsupported git diff option {unknown[0]}; allowed: {', '.join(DIFF_OPTIONS)}")
     operands = [arg for arg in diff_args[:cut] if not arg.startswith("-")]
     listed = git_or_fail(["rev-parse", "--revs-only", *operands], start).decode().split() if operands else []
+    for operand in operands:  # git would take it for a path, and the pinned comparison would lose it
+        if not git(["rev-parse", "--revs-only", operand], start, check=False):
+            raise PlanError(f"{operand} is not a revision; a path goes after its own `--`")
     # git prints `B A ^base` for A...B, `B ^A` for A..B, `A B` for two arguments.
     bases = [rev[1:] for rev in listed if rev.startswith("^")]
     tips = [rev for rev in listed if not rev.startswith("^")]
@@ -307,8 +315,39 @@ def git_target(root, start, diff_args):
         tree = {"kind": "commit", "sha": commit}
     else:
         tree = {"kind": "index" if {"--cached", "--staged"} & set(options) else "worktree", "sha": None}
-    return {"kind": "git", "label": " ".join(diff_args) or "unstaged changes",
-            "base": base or empty_tree(root), "head": right or head, "tree": tree}
+    base = base or empty_tree(root)
+    # The same comparison with its base pinned: `finalize.py close` repeats it to see what joined the target.
+    pinned = ["--cached"] if tree["kind"] == "index" else []
+    pinned += [base] if operands or pinned or "--merge-base" in options else []
+    scope = {"diffArgs": [*pinned, *diff_args[cut:]], "start": start} if not right else None
+    return {"kind": "git", "label": label, "base": base, "head": right or head, "tree": tree, "scope": scope}
+
+
+def scope_prefixes(text, root, option):
+    """Prefixes of --paths or --exclude, relative to the root however they were spelled; '' is all of it."""
+    prefixes = []
+    for given in filter(None, (part.strip() for part in text.split(","))):
+        path = os.path.relpath(os.path.join(root, given), root)
+        if path.split(os.sep)[0] == ".." and os.path.isabs(given):
+            path = os.path.relpath(os.path.realpath(given), root)
+        if path.split(os.sep)[0] == "..":
+            raise PlanError(f"{option} {given} is outside the repository; prefixes start at its root")
+        prefixes.append("" if path == "." else path + "/" * given.endswith("/"))
+    return prefixes
+
+
+def check_scope(root, start, include, diff_args, changed):
+    """A mistyped path selects nothing, and an empty review would read as a clean one."""
+    tracked = [fs_path(raw) for raw in git_or_fail(["ls-files", "-z"], root).split(b"\0")] if include else []
+    for prefix in include:
+        if not any(path.startswith(prefix) for path in (*changed, *tracked)):
+            raise PlanError(f"--paths {prefix} matches nothing; prefixes start at the repository root, and new files "
+                            "need --untracked")
+    cut = diff_args.index("--") if "--" in diff_args else len(diff_args)
+    for spec in diff_args[cut + 1:]:
+        if not (git_or_fail(["ls-files", "--cached", "--others", "--exclude-standard", "--", spec], start)
+                or git_or_fail(["diff", "--name-only", *diff_args[:cut], "--", spec], start)):
+            raise PlanError(f"the path {spec} matches nothing")
 
 
 def file_target(root, path, sha):
@@ -327,7 +366,7 @@ def file_target(root, path, sha):
             raise PlanError(f"--tree {sha} is not a commit of this clone; fetch it, or leave --tree out")
         head = resolved.decode().strip()
         tree = {"kind": "commit", "sha": head}
-    target = {"kind": "diff-file", "label": "diff file", "base": None, "head": head, "tree": tree}
+    target = {"kind": "diff-file", "label": "diff file", "base": None, "head": head, "tree": tree, "scope": None}
     return target, parse_diff(text_of(raw))
 
 
@@ -337,13 +376,15 @@ def follow_up_target(root, run_dir):
     result = read_json(os.path.join(run_dir, "result.json"))
     if not previous or not result:
         raise PlanError(f"{run_dir} is not a finished run (plan.json and result.json are both needed)")
+    if not os.path.exists(os.path.join(run_dir, "export.json")):
+        raise PlanError(f"{run_dir} has a return its result does not hold: run `collect` and `close` there first")
     if previous["repoRoot"] != root:
         raise PlanError(f"{run_dir} reviewed another checkout: {previous['repoRoot']}")
     base = previous["base"] or previous["tree"]["sha"]
     if not base:
         raise PlanError("the previous run reviewed a diff file without its commit: there is nothing to compare the tree with")
     target = {"kind": "follow-up", "label": f"follow-up of {previous['label']}", "base": base,
-              "head": head_commit(root), "tree": {"kind": "worktree", "sha": None}}
+              "head": head_commit(root), "tree": {"kind": "worktree", "sha": None}, "scope": previous["scope"]}
     return target, previous, result
 
 
@@ -397,13 +438,20 @@ def stored_findings(path, slot):
 
 
 def tree_note(tree):
-    """Where an agent reads the reviewed code from, when that is not simply the working tree."""
+    """Which copy of the code is under review, and where an agent reads it."""
     if tree["kind"] == "commit":
         return (f"The reviewed code is commit {tree['sha']}: read it with `git show {tree['sha']}:<path>`, the working "
                 "tree may differ.")
-    return {"index": "The reviewed code is the index: read it with `git show :<path>`, the working tree may differ.",
+    return {"worktree": "The reviewed code is the working tree. What is staged or committed is not under review: a "
+                        "difference between the index and the working tree is not a finding.",
+            "index": "The reviewed code is the index: read it with `git show :<path>`, the working tree may differ.",
             "none": "The reviewed commit is not in this clone: the diff is the only proof of what changed, the working "
                     "tree may differ."}.get(tree["kind"])
+
+
+def put_command(run_dir, slot):
+    """The shell line with which an agent submits its return."""
+    return f"python3 {shlex.quote(SCRIPTS_DIR + '/finalize.py')} put --run-dir {shlex.quote(run_dir)} --slot {slot} <<'JSON'"
 
 
 def axis_prompt(run_dir, root, tree, slot, review_md, packs, dismissed):
@@ -427,25 +475,47 @@ def axis_prompt(run_dir, root, tree, slot, review_md, packs, dismissed):
     if slot["chunk"]:
         lines.append(f"This is chunk {slot['chunk']}: review only the files in this diff and do NOT speculate "
                      "about the omitted ones.")
-    if tree_note(tree):
-        lines.append(tree_note(tree))
-    lines += ["Do the work yourself; do not spawn other agents. Change no file.", "",
+    lines += [tree_note(tree), "Do the work yourself; do not spawn other agents. Change no file.", "",
               "Finish by submitting your findings, `[]` when there are none. The script checks them; when it "
               "rejects the array, correct it and submit again. Its one-line reply is your whole final message.", "",
-              f"python3 {SCRIPTS_DIR}/finalize.py put --run-dir {run_dir} --slot {slot['slot']} <<'JSON'",
+              put_command(run_dir, slot["slot"]),
               "[ … ]", "JSON", ""]
     return "\n".join(lines)
 
 
 # --- finding history ---------------------------------------------------------------------------
 
-def dismissed_digest(state, reviewed, verifier_version):
+def decisions(entry):
+    """A history entry, then the `wontfix` decisions on the same key at other places."""
+    others = entry.get("also")
+    return [entry, *(one for one in (others if isinstance(others, list) else ()) if isinstance(one, dict))]
+
+
+def place(entry):
+    """(path, line or None) of a stored `file_line`; older entries hold ranges, or no line."""
+    text = str(entry.get("file_line") or "")
+    match = PLACE_RE.fullmatch(text)
+    return (match.group(1), int(match.group(2))) if match else (text, None)
+
+
+def dismissed_digest(state, reviewed, verifier_version, root, tree):
     """Lines about findings already decided on, those in reviewed files first, then the most recent."""
-    now, picked = now_iso(), []
-    for key, entry in (state.get("findings") or {}).items():
-        if not isinstance(entry, dict):
-            continue
+    now, picked, contents = now_iso(), [], {}
+
+    def gone(entry):
+        """The code it was about is not in the reviewed tree: it says nothing about what is there now."""
+        path, line = place(entry)
+        if line is None or not entry.get("code_hash") or tree["kind"] == "none":
+            return False
+        if path not in contents:
+            contents[path] = hashing.split_lines(read_content(root, tree, path))
+        return hashing.locate(contents[path], line, entry["code_hash"]) is None
+
+    entries = [(key, entry) for key, entry in (state.get("findings") or {}).items() if isinstance(entry, dict)]
+    for key, entry in [(key, one) for key, entry in entries for one in decisions(entry)]:
         status = entry.get("status")
+        if status in ("wontfix", "rejected") and gone(entry):
+            continue
         if status == "wontfix":
             label = "WONTFIX"
         elif status == "snoozed" and str(entry.get("snoozed_until") or "") > now:
@@ -454,9 +524,9 @@ def dismissed_digest(state, reviewed, verifier_version):
             label = f"REJECTED score {entry.get('score', '?')}"
         else:
             continue
-        place = str(entry.get("file_line") or "no location")
-        picked.append((place.rsplit(":", 1)[0] in reviewed, str(entry.get("last_seen_at") or ""),
-                       f"[{label}] {key} @ {place} ({entry.get('severity')})"))
+        where = str(entry.get("file_line") or "no location")
+        picked.append((where.rsplit(":", 1)[0] in reviewed, str(entry.get("last_seen_at") or ""),
+                       f"[{label}] {key} @ {where} ({entry.get('severity')})"))
     picked.sort(key=lambda item: item[:2], reverse=True)
     return [line for _, _, line in picked[:DIGEST_LIMIT]]
 
@@ -468,19 +538,25 @@ def ignore_output(root):
         write_atomic(path, "*\n")
 
 
-def prune(directory, keep):
-    """Drop run directories, and checkpoint files of older versions, unused for a week."""
+def prune(directory, keep, ours):
+    """Drop run directories, and checkpoint files of older versions, unused for a week.
+
+    `ours` is off for a configured directory: it may hold files of the project, so only what is
+    certainly a run goes. Plans running at the same time prune the same names.
+    """
     limit = time.time() - PRUNE_DAYS * 86400
     for name in os.listdir(directory):
         path = os.path.join(directory, name)
         if path in keep:
             continue
-        if RUN_DIR_RE.match(name) and os.path.isdir(path):
-            marker = os.path.join(path, "plan.json")
-            if os.path.getmtime(marker if os.path.exists(marker) else path) < limit:
-                shutil.rmtree(path, ignore_errors=True)
-        elif OLD_CHECKPOINT_RE.match(name) and os.path.getmtime(path) < limit:
-            os.unlink(path)
+        with contextlib.suppress(FileNotFoundError):
+            if RUN_DIR_RE.match(name) and os.path.isdir(path):
+                marker = os.path.join(path, "plan.json")
+                planned = os.path.exists(marker)
+                if (planned or ours) and os.path.getmtime(marker if planned else path) < limit:
+                    shutil.rmtree(path, ignore_errors=True)
+            elif ours and OLD_CHECKPOINT_RE.match(name) and os.path.getmtime(path) < limit:
+                os.unlink(path)
 
 
 # --- main --------------------------------------------------------------------------------------
@@ -489,15 +565,49 @@ def resolve_target(args, diff_args, root, start):
     """(target, records, unmerged paths, previous plan, previous result, edited paths)."""
     if args.follow_up:
         target, previous, result = follow_up_target(root, args.follow_up)
-        edited = set(edited_since(root, previous["snapshot"], unreviewed(previous["own"])))
+        # Files that run could not review, or not as they were at its end, are still to be reviewed.
+        edited = {*edited_since(root, previous["snapshot"], unreviewed(previous["own"])), *result["unreviewed"],
+                  *joined(previous)}
         records, unmerged = git_records([target["base"]], root)
+        if previous["scope"]:  # the target stays the one that was asked for
+            target["scope"] = {**previous["scope"], "known": sorted({*previous["scope"]["known"], *edited})}
+        else:
+            target["scope"] = {"diffArgs": [target["base"]], "start": root,
+                               "known": sorted({*edited, *(record["path"] for record in records)})}
         return target, [r for r in records if r["path"] in edited], unmerged, previous, result, edited
     if args.diff_file:
         target, records = file_target(root, args.diff_file, args.tree)
         return target, records, [], None, None, None
-    target = git_target(root, start, diff_args)
+    label = " ".join(diff_args) or "unstaged changes"
+    if head_commit(root) is None:  # no commit yet: HEAD, the default target, is everything there is
+        diff_args = [empty_tree(root) if arg == "HEAD" else arg for arg in diff_args]
+    target = git_target(root, start, diff_args, label)
     records, unmerged = git_records(diff_args, start)
     return target, records, unmerged, None, None, None
+
+
+def select_records(records, scope, settings):
+    """(records below the scope's prefixes, their selection by select-files.py)."""
+    rules = selection.load_classes(selection.DEFAULT_CLASSES_PATH)
+    extra = selection.parse_extra_classes(json.dumps(settings["extraFileClasses"]))
+    if scope["include"]:
+        records = [record for record in records if selection.match_prefix(scope["include"], record["path"])]
+    return records, selection.select(
+        records, selection.compile_rule_list(rules["secret"]), scope["exclude"], scope["exempt"],
+        selection.compile_rule_list(rules["exclude"]), settings["maxFileDiffBytes"] or sys.maxsize,
+        selection.compile_class_rules(rules["classes"]) + selection.compile_class_rules(extra),
+        selection.compile_content_signals(rules.get("content_signals", {})))
+
+
+def joined(plan):
+    """Tracked files that became part of the target after it was planned: no agent was given them."""
+    scope = plan["scope"]
+    if scope is None:  # a commit or a diff file: it cannot change
+        return []
+    records, _ = git_records(scope["diffArgs"], scope["start"])
+    _, selected = select_records(records, scope, plan["settings"])
+    return sorted({entry["path"] for entry in selected["reviewable"] if not is_own(entry["path"], plan["own"])}
+                  - set(scope["known"]))
 
 
 def output_locations(settings, root, history_root, config_path):
@@ -510,6 +620,8 @@ def output_locations(settings, root, history_root, config_path):
     files = [relative[key] for key in ("stateFile", "historyFile", "snoozeFile", "gateVerdictFile")]
     if config_path:
         files.append(os.path.relpath(config_path, root))
+    # A linked history stays a link: writing replaces the file the path names.
+    where |= {key: os.path.realpath(where[key]) for key in ("stateFile", "historyFile")}
     return where, {"dirs": dirs, "files": files}
 
 
@@ -528,7 +640,7 @@ def build(args, diff_args):
     checked(settings, "verifierEffort", EFFORTS, warnings)
     where, own = output_locations(settings, root, history_root, config_path)
     try:
-        extra_classes = selection.parse_extra_classes(json.dumps(settings["extraFileClasses"]))
+        selection.parse_extra_classes(json.dumps(settings["extraFileClasses"]))
         codegraph = json.loads(args.codegraph) if args.codegraph else {}
     except ValueError as ex:
         raise PlanError(str(ex))
@@ -538,25 +650,31 @@ def build(args, diff_args):
     rules = selection.load_classes(selection.DEFAULT_CLASSES_PATH)
     exclude_rules = selection.compile_rule_list(rules["exclude"])
     secret_rules = selection.compile_rule_list(rules["secret"])
-    include = [prefix.removeprefix("./") for prefix in selection.split_csv(args.paths)]
-    exclude = [prefix.removeprefix("./") for prefix in selection.split_csv(args.exclude)]
+    include = scope_prefixes(args.paths, root, "--paths")
+    include = [] if "" in include else include
+    exclude = scope_prefixes(args.exclude, root, "--exclude")
+    if "" in exclude:
+        raise PlanError("--exclude names the whole repository")
     max_bytes = settings["maxFileDiffBytes"] or sys.maxsize
 
     target, records, unmerged, previous, result, edited = resolve_target(args, diff_args, root, start)
+    # A follow-up reviews every edit. What the first scope named explicitly stays reviewable in it.
+    exempt = previous["paths"] if previous else include
     if args.untracked or args.follow_up:
-        extra, notes = untracked_records(root, lambda path: is_own(path, own), max_bytes, exclude,
-                                         (exclude_rules, secret_rules), edited)
+        extra, notes = untracked_records(root, lambda path: is_own(path, own), max_bytes, exclude, exempt,
+                                         exclude_rules, secret_rules, edited)
         records += extra
         warnings += notes
     if unmerged:
-        warnings.append(f"unresolved merge conflict, no diff to review: {', '.join(unmerged)}")
+        conflict = f"unresolved merge conflict, no diff to review: {', '.join(unmerged)}"
+        if not records:
+            raise PlanError(conflict)
+        warnings.append(conflict)
+    changed = [record["path"] for record in records]
+    check_scope(root, start, include, diff_args, changed)
     total = len(records)
-    if include:
-        records = [record for record in records if selection.match_prefix(include, record["path"])]
-    selected = selection.select(
-        records, secret_rules, exclude, include, exclude_rules, max_bytes,
-        selection.compile_class_rules(rules["classes"]) + selection.compile_class_rules(extra_classes),
-        selection.compile_content_signals(rules.get("content_signals", {})))
+    scope = {"include": include, "exclude": exclude, "exempt": exempt}
+    records, selected = select_records(records, scope, settings)
     reviewable = selected["reviewable"]
     paths = [entry["path"] for entry in reviewable]
     sections = {record["path"]: record["diff"] for record in records if record["path"] in set(paths)}
@@ -572,8 +690,10 @@ def build(args, diff_args):
         "warnings": warnings,
     }
     if not records and not edited:
-        report["warnings"].append("no file changed since the run followed: its verdict stands" if previous
-                                  else "nothing to review: the target has no changed file")
+        report["warnings"].append(
+            "no file changed since the run followed: its verdict stands" if previous
+            else f"nothing to review: {total} changed file{'s' * (total > 1)}, none below --paths" if total
+            else "nothing to review: the target has no changed file")
         return report
 
     review_md = os.path.join(root, REVIEW_MD)
@@ -586,7 +706,8 @@ def build(args, diff_args):
         os.makedirs(os.path.join(run_dir, name), exist_ok=True)
     ignore_output(root)
     ignore_output(history_root)
-    prune(where["checkpointDir"], {run_dir, previous["runDir"] if previous else None})
+    prune(where["checkpointDir"], {run_dir, previous["runDir"] if previous else None},
+          settings["checkpointDir"] == DEFAULTS["checkpointDir"])
 
     verifier_fields, verifier_text = frontmatter(os.path.join(SKILL_ROOT, "agents", "verifier.md"))
     verifier_version = int(verifier_fields["version"])
@@ -594,7 +715,9 @@ def build(args, diff_args):
         state = read_json(where["stateFile"], {}) or {}
     except ValueError as ex:
         raise PlanError(f"{where['stateFile']} is not valid JSON: {ex}")
-    digest = dismissed_digest(state, set(paths), verifier_version)
+    if not isinstance(state, dict):
+        raise PlanError(f"{where['stateFile']} does not hold a finding history")
+    digest = dismissed_digest(state, set(paths), verifier_version, root, target["tree"])
     write_atomic(os.path.join(run_dir, "dismissed.md"), "".join(line + "\n" for line in digest))
 
     slots, skipped, personas = [], [], {}
@@ -638,7 +761,9 @@ def build(args, diff_args):
         done = stored_findings(os.path.join(run_dir, "findings", f"{slot['slot']}.json"), slot["slot"])
         slot["status"] = "resumed" if done else "spawn"
     # A gate result needs a command run in this session, and `collect` has to run again to take it in.
-    for leftover in (os.path.join("findings", f"{GATES_SLOT}.json"), "brief.md", "collected.json"):
+    # Until `close` has, there is no result: an earlier one must not pass for this review's.
+    for leftover in (os.path.join("findings", f"{GATES_SLOT}.json"), "brief.md", "collected.json", "result.json",
+                     "export.json"):
         if os.path.exists(os.path.join(run_dir, leftover)):
             os.unlink(os.path.join(run_dir, leftover))
 
@@ -652,10 +777,13 @@ def build(args, diff_args):
     write_atomic(os.path.join(run_dir, "plan.json"), {
         "version": 1, "createdAt": now_iso(), "key": key, "runDir": run_dir, "repoRoot": root,
         "label": target["label"], "base": target["base"], "head": target["head"], "tree": target["tree"],
+        "scope": {**scope, "known": changed, **target["scope"]} if target["scope"] else None,
         "previousRun": previous["runDir"] if previous else None,
         "firstNumber": result["highestNumber"] + 1 if result else 1,
         "settings": settings, "stateFile": where["stateFile"], "historyFile": where["historyFile"],
-        "snoozeFile": where["snoozeFile"], "own": own,
+        "snoozeFile": where["snoozeFile"], "gateVerdictFile": where["gateVerdictFile"], "own": own,
+        "paths": exempt, "reviewed": sorted({*paths, *(previous["reviewed"] if previous else ())}),
+        "unmerged": unmerged, "notReviewed": sorted({*changed, *unmerged} - set(paths)),
         "verifierVersion": verifier_version, "reviewMd": review_md, "slots": slots, "skippedAxes": skipped,
         "contentHashes": content_hashes(root, target["tree"], paths),
         "snapshot": snapshot(root, unreviewed(own)),

@@ -114,6 +114,26 @@ class TestGateVerdict(unittest.TestCase):
                 p = run(findings, ["--timestamp", TS, *extra])
                 self.assertEqual(json.loads(p.stdout)["action"], action)
 
+    def test_a_run_directory_decides_coverage_and_file_by_itself(self):
+        cases = [({"partial": False, "unreviewed": []}, True, "none"), ({"partial": True, "unreviewed": []}, False, "rerun"),
+                 ({"partial": False, "unreviewed": ["a.py"]}, False, "rerun")]
+        for result, passed, action in cases:
+            with self.subTest(result), tempfile.TemporaryDirectory() as d:
+                out_path = os.path.join(d, "out", "verdict.json")
+                for name, content in (("plan.json", {"gateVerdictFile": out_path}), ("export.json", []),
+                                      ("result.json", {**result, "head": "abc"})):
+                    with open(os.path.join(d, name), "w") as fh:
+                        json.dump(content, fh)
+                p = run(None, ["--run-dir", d], raw="")
+                self.assertEqual(p.returncode, 0 if passed else 1, p.stderr)
+                with open(out_path) as fh:
+                    out = json.load(fh)
+                self.assertEqual((out["pass"], out["action"], out["partial"], out["reviewedSha"]),
+                                 (passed, action, not passed, "abc"))
+                os.unlink(os.path.join(d, "export.json"))
+                p = run(None, ["--run-dir", d], raw="")
+                self.assertEqual((p.returncode, p.stdout), (2, ""))
+
     def test_malformed_input_exits_2(self):
         p = run(None, ["--severity", "critical"], raw="not json")
         self.assertEqual(p.returncode, 2)
