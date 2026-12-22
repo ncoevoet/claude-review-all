@@ -48,3 +48,4 @@ A lesson that rests only on `confounded` rows is a guess.
 | a1680b8 | gate `--fix`, phase-gate.md, `since <ref>` | applies the blocking findings, reviews the edits, at most 2 rounds | one live run with 3 planted defects: 3 fixed, tests green; no A/B | unmeasured |
 | 252b8e1 | plan.py `--follow-up` | fixes that leave no diff are still judged by `close` | live run before: the final verdict was emitted on a hand-written `[]`; after: from the follow-up's own `export.json` | unmeasured |
 | 14b7d5e | SKILL.md Spec Existence Check | a missing spec carries provenance and skips the verifier | live run before: scored 60, appendix, gate passed; after: gate blocked; one run each | unmeasured |
+| 756fa2f | plan.py, finalize.py, gate-verdict.py, code-hash.py, phase-gate.md | false passes and lost dismissals found by two independent reviews; false block found by a live run; `since <ref> --staged` | each reproduced, then a test; no A/B | unmeasured |
