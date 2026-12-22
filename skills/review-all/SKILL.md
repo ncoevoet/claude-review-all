@@ -1,7 +1,7 @@
 ---
 name: review-all
 description: "Multi-agent code review for diffs (project-agnostic). Covers standards, bugs, security, DRY, smells, perf, tests, API contracts, a11y/i18n. Verifies each finding to eliminate false positives. Use for /review-all, pre-PR/pre-commit review, or auditing uncommitted/staged changes."
-argument-hint: "[target] [--paths a,b] [--exclude x,y]"
+argument-hint: "[gate [--fix] [--severity critical|important|debt]] [target] [--paths a,b] [--exclude x,y]"
 effort: high
 allowed-tools: Bash(git diff:*) Bash(git log:*) Bash(git status:*) Bash(git show:*) Bash(git merge-base:*) Bash(git blame:*) Bash(gh pr diff:*) Bash(gh pr view:*) Bash(gh pr comment:*) Bash(gh issue create:*) Bash(lsof:*) Bash(timeout:*) Bash(bash:*) Bash(python3:*) Bash(mkdir:*) Read Glob Grep Write Edit AskUserQuestion
 ---
@@ -98,7 +98,7 @@ Downstream phases MUST consult `toolchain.available` before invoking a tool. Nev
 
 If `$ARGUMENTS == "init"` → load **`references/init-wizard.md`** and run that flow instead of a review. Exit after the wizard writes the config.
 
-If `$ARGUMENTS` begins with `gate` OR contains the `--ci` flag → **gate mode**: load **`references/phase-gate.md`** and follow it. Strip the `gate` keyword / `--ci` flag and the `--severity <floor>` / `--reviewed-sha <value>` flags (if present), then parse the REMAINDER as a normal target — so `gate`, `gate --staged`, `gate PR #42 --severity important`, `--ci vs main` all resolve their diff the usual way. Gate mode runs Phases 0–2.75 then emits a machine-readable verdict (`gate-verdict.json` + exit code) with **NO** Phase 3 report and **NO** Phase 4 menu. `--severity` overrides the `gateSeverityFloor` config key.
+If `$ARGUMENTS` begins with `gate` OR contains the `--ci` flag → **gate mode**: load **`references/phase-gate.md`** and follow it. Strip the `gate` keyword / `--ci` flag and the `--fix`, `--severity <floor>` / `--reviewed-sha <value>` flags (if present), then parse the REMAINDER as a normal target — so `gate`, `gate --staged`, `gate PR #42 --severity important`, `--ci vs main` all resolve their diff the usual way. Gate mode runs Phases 0–2.75 then emits a machine-readable verdict (`gate-verdict.json` + exit code) with **NO** Phase 3 report and **NO** Phase 4 menu. `--severity` overrides the `gateSeverityFloor` config key. With **`--fix`**, gate mode also applies the blocking findings, reviews the edits, and emits the verdict of the result (`phase-gate.md` → *`gate --fix`*); outside gate mode `--fix` is refused with that hint.
 
 Otherwise parse `$ARGUMENTS`.
 
@@ -112,6 +112,7 @@ Otherwise parse `$ARGUMENTS`.
 | `last commit`, `last N commits` | those commits | `-- HEAD~N..HEAD` |
 | `vs <branch>` or `branch...HEAD` | the current branch since its merge-base with `<branch>` | `-- <branch>...HEAD` |
 | `<sha1>..<sha2>` | that range | `-- <sha1>..<sha2>` |
+| `since <ref>` | everything after `<ref>`: commits, staged and unstaged changes; no untracked files | `-- <ref>` |
 | `PR #N` or `#N` | the pull request; `gh pr view N --json title,body,headRefOid` gives its intent and head | `gh pr diff N \| python3 scripts/plan.py … --diff-file - --tree <headRefOid>`; without `--tree` when that commit is not in the clone |
 | file paths | those files, against HEAD | `-- HEAD -- <files>` |
 
@@ -482,7 +483,7 @@ The ONLY condition that skips the menu: every report section reads "None found."
 
 **Report-before-menu ordering (hard rule).** Emit the COMPLETE Phase 3 report as user-visible text FIRST; the `AskUserQuestion` menu call must be the IMMEDIATELY NEXT action — zero tool calls between the report text and the menu call (no Write, no Bash, no export). Text emitted between tool calls may not render for the user, and the interactive menu pins to the prompt — any tool call in between makes the menu appear before (or without) the report. Artifact writes (report file, exports) happen only after a menu choice. Calling the menu before the report text is the mirror failure of skipping the menu: the user cannot triage findings they have not seen. The menu's question text MUST carry the verdict summary (`Review done — N must-fix: X 🔴, Y 🟠 (+Z optional). Full report above ↑`) so the choice is decidable even when the report has scrolled off-screen.
 
-**Gate mode is exempt** (Step 0.1 / `references/phase-gate.md`): it produces no Phase 3 report and no menu — the `gate-verdict.json` + exit code is its terminal step. The mandatory-menu rule does not apply when the run resolved to gate mode.
+**Gate mode is exempt** (Step 0.1 / `references/phase-gate.md`): it produces no Phase 3 report and no menu — the `gate-verdict.json` + exit code is its terminal step. The mandatory-menu rule does not apply when the run resolved to gate mode. `gate --fix` borrows the apply-fixes routine of `phase-4-menu.md`, never its menu.
 
 Present the **primary menu** via `AskUserQuestion` (single-select, ≤4 options) in ONE step — no scope sub-menu. Labels carry the concrete finding IDs: `Fix <tiers present> (#a–b)` (Recommended; 🔴+🟠+🟡), `Fix must-fix only (#a–b)` (only when must-fix and 🟡 both exist), **Triage one-by-one** (≥2 fixable), **Done**. With nothing fixable: `Fix suggested (#a–b)` / **Done** when 🔵 exist, else `Ask about a finding` / **Done** — every menu has at least 2 options. Everything else (export, ticket, tests, ask, deep-dive, post to PR, snooze, wontfix, re-run, the `C/I/D/S + #IDs` expression grammar) is typed in the menu's `Other` field — no extended actions menu. Full assembly rules, the grammar, the free-text actions table, and the guided triage loop live in `references/phase-4-menu.md`.
 

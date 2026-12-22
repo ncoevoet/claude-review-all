@@ -61,6 +61,15 @@ need "$MENU" 'finalize\.py mark .*--status' "dismissals recorded by the script"
 need "$MENU" 'finalize\.py mark .*--outcome' "fix outcomes recorded by the script"
 need "$MENU" 'plan\.py .*--follow-up' "delta review planned as a follow-up"
 
+# --- gate --fix: what keeps an unattended fix honest ---
+need "$SKILL" 'With \*\*`--fix`\*\*, gate mode also applies' "gate --fix reachable from the arguments"
+need "$GATE" 'severity critical\|important\|debt' "gate --fix refuses to apply optional findings"
+need "$GATE" '`applyRefused` in .* is not null' "gate --fix does not edit a tree it did not review"
+need "$GATE" 'Record an outcome for every entry' "an entry without an outcome stays blocking"
+need "$GATE" 'passed before the fixes and fails after them goes into the `gates` slot as `CRITICAL`' "a fix that breaks a gate stays blocked"
+need "$GATE" 'At most 2 fix rounds' "gate --fix terminates"
+need "$GATE" 'Never\*\*: commit, push, stage' "gate --fix leaves git alone"
+
 # --- helpers that plan.py and finalize.py now run: a direct call would do the work twice ---
 removed='checkpoint\.py (load|save)|python3 scripts/(select-files|select-agents|agent-order|workspaces|dedupe|state-sweep)\.py'
 if grep -rnE --include='*.md' "$removed" "$ROOT/skills/review-all" >&2; then

@@ -2,7 +2,7 @@
 
 Loaded by `/review-all` when the target resolves to **gate mode** (Step 0.1: `$ARGUMENTS` begins with `gate`, or the `--ci` flag is present). Gate mode makes review-all consumable by a CI step or an autonomous loop (e.g. the `goal-loop` plugin's oracle): it runs the full review machinery but replaces the human-facing Phase 3 report + Phase 4 menu with a single machine-readable verdict and an exit code.
 
-**The contract in one line:** run Phases 0–2.75 unchanged, then emit `gate-verdict.json` and terminate. **Never** call `AskUserQuestion`. **Never** present the Phase 4 menu. **Never** print the prose report.
+**The contract in one line:** run Phases 0–2.75 unchanged, then emit `gate-verdict.json` and terminate. **Never** call `AskUserQuestion`. **Never** present the Phase 4 menu. **Never** print the prose report. Plain gate mode changes no source file; `gate --fix` does, and only as described in [`gate --fix`](#gate---fix).
 
 ## Why a separate mode
 
@@ -33,7 +33,25 @@ Normal `/review-all` is interactive by design — Phase 4's menu is a *mandatory
 
    When blocked, follow it with one line per `blocking[]` entry — the fix request: `F3 🟡 src/x.ts:42 — <title> → <fix>`.
 
-   Do **not** open any menu, ask any question, or apply any fix. The caller (CI / loop) reads the exit code + `gate-verdict.json` and decides what to do.
+   Do **not** open any menu, ask any question, or apply any fix (unless `--fix` was passed, below). The caller (CI / loop) reads the exit code + `gate-verdict.json` and decides what to do.
+
+## `gate --fix`
+
+`gate --fix [target]` requests the fixes and carries them out: verdict → fixes → review of the edits → new verdict. It is for direct use, before a commit or a push. CI and loops use plain `gate` and act on `blocking[]` themselves.
+
+**Floor.** `debt` by default, so 🔴, 🟠 and 🟡 findings are fixed; `gateSeverityFloor` does not apply. `--severity critical|important|debt` narrows it. Any other value is refused: 🔵 and ⚪ findings are never applied without a user choosing them.
+
+1. **Run the flow above through step 5.** `action` is `none` or `rerun` → there is nothing to fix; go to the summary line.
+2. **Check that fixing is allowed.** `applyRefused` in `<runDir>/result.json` is not null → the working tree does not hold the reviewed code (a PR diff, a range that does not end at HEAD, a `--staged` target whose files also carry unstaged edits). Apply nothing, keep the verdict, and add `not fixed: <applyRefused>` to the summary line.
+3. **Apply every `blocking[]` entry** with the *Apply-fixes routine* of `phase-4-menu.md`, its *Guardrails* included: Read before Edit, one targeted edit, no new file. The full text of a finding is in `result.json`, under `findings` or `carried`.
+4. **Record an outcome for every entry**, also for those not applied: `finalize.py mark --run-dir <runDir> --id F<N> --outcome applied|manual|skipped|guardrail-blocked --reason "…"`, with `--path <file>` when the fix is in another file. An entry without an outcome counts as not fixed. No entry applied → the verdict stands; go to the summary line.
+5. **Review the edits.** `plan.py --repo <repoRoot> --follow-up <runDir>` prints a new `runDir` covering the edited files. Run Phase 1 on its `workspaces`, submit the `gates` and `brief` slots, then Phases 2 to 2.75 as usual. **A gate command that passed before the fixes and fails after them goes into the `gates` slot as `CRITICAL`**, whatever tier that failure normally gets: a fix that breaks the build must not end in a pass.
+6. **New verdict**, from the new `runDir`'s `export.json`, with the same `--severity` and `--out`. An earlier blocking finding is still in it, with its number, unless its outcome is `applied`, its file changed, and the follow-up did not raise it again.
+7. **Still `action: fix` → repeat from step 3 once more.** At most 2 fix rounds; after the second the verdict is final, whatever it says.
+
+**Summary line**: the one of *Flow* step 6, extended with `fixed <A>, not fixed <B>, <R> round(s); covers the first review plus the <N> edited files, not a second full review`. When blocked, the list of remaining entries follows, each with the `carryReason` of `result.json` when it has one.
+
+**Never**: commit, push, stage, stash, or roll back; open a menu; ask a question. The fixes are left as unstaged edits, and the caller decides what to do with them. A `--reviewed-sha` value describes the tree before the fixes, so do not combine it with `--fix`.
 
 ## REVIEW.md in gate mode
 
@@ -84,7 +102,7 @@ Phase 2's per-axis checkpoints (`phase-2-agents.md` → *Checkpoint resume*) app
 ## What gate mode must NOT do
 
 - No `AskUserQuestion` — anywhere in the gate path.
-- No Phase 3 prose report, no Phase 4 menu, no fix application, no ticket/PR writes.
+- No Phase 3 prose report, no Phase 4 menu, no ticket/PR writes; no fix application unless `--fix` was passed.
 - No blocking on appendix (50–74) or ⚪ QUESTION findings (QUESTION rank is below every normal floor).
 - No blocking on an `unverified` finding, whatever it scored — the claim has no observation behind it.
 - No silent pass on partial coverage — `--partial` forces a fail.

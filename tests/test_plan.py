@@ -74,6 +74,17 @@ class TestTarget(RunCase):
         self.assertNotIn("line 20 changed", self.plan_file(report, "slices/01-standards.diff"))
         self.assertIn("git show :<path>", self.plan_file(report, "spawn/01-standards.md"))
 
+    def test_since_a_commit_takes_commits_index_and_working_tree(self):
+        since = self.commit({"a.py": SOURCE, "b.py": SOURCE, "c.py": SOURCE, "d.py": SOURCE})
+        self.commit({"a.py": edited()})
+        self.write("b.py", edited())
+        self.git("add", "b.py")
+        self.write("c.py", edited())
+        self.write("new.py", "x = 1\n")
+        report = self.plan("--", since)
+        self.assertEqual((report["base"], report["tree"]), (since, "worktree"))
+        self.assertEqual(self.paths(report), [["M", "a.py"], ["M", "b.py"], ["M", "c.py"]])
+
     def test_ranges_resolve_both_sides(self):
         base = self.commit({"src/a.py": SOURCE})
         self.git("checkout", "-q", "-b", "topic")
