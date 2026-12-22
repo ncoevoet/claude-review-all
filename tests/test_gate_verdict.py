@@ -94,6 +94,26 @@ class TestGateVerdict(unittest.TestCase):
             self.assertEqual(disk["reviewedSha"], "abc123")
             self.assertFalse(disk["pass"])
 
+    def test_blocking_entries_carry_the_fix_request(self):
+        finding = {**CRIT, "impact": "remote code execution", "fix": "pass an argument array"}
+        entry = json.loads(run([finding], ["--timestamp", TS]).stdout)["blocking"][0]
+        self.assertEqual(entry["root_cause_key"], "cmd-injection:src/a.ts")
+        self.assertEqual(entry["impact"], "remote code execution")
+        self.assertEqual(entry["fix"], "pass an argument array")
+
+    def test_debt_floor_requests_all_three_tiers(self):
+        suggested = {"id": "F4", "severity": "SUGGESTED", "file": "src/d.ts", "title": "s"}
+        out = json.loads(run([CRIT, IMP, DEBT, suggested], ["--severity", "debt", "--timestamp", TS]).stdout)
+        self.assertEqual([b["id"] for b in out["blocking"]], ["F1", "F2", "F3"])
+
+    def test_action(self):
+        cases = [([], [], "none"), ([DEBT], [], "none"), ([CRIT], [], "fix"),
+                 ([], ["--partial"], "rerun"), ([CRIT], ["--partial"], "fix")]
+        for findings, extra, action in cases:
+            with self.subTest(findings=len(findings), extra=extra):
+                p = run(findings, ["--timestamp", TS, *extra])
+                self.assertEqual(json.loads(p.stdout)["action"], action)
+
     def test_malformed_input_exits_2(self):
         p = run(None, ["--severity", "critical"], raw="not json")
         self.assertEqual(p.returncode, 2)

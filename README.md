@@ -70,7 +70,9 @@ Findings dismissed as `wontfix` or rejected by the verifier are stored in `.clau
   "blocking": [ {"id": "F3", "severity": "CRITICAL", "file": "src/x.ts", "line": 42, "title": "unguarded null deref"} ] }
 ```
 
-By default only 🔴 findings block; `--severity important` makes 🟠 block too. Appendix and `unverified` findings never block. If any agent fails to return, the gate fails. See `references/phase-gate.md`.
+A blocked verdict is a fix request: each `blocking[]` entry carries the location, the impact and the suggested fix, and `action` says what to do next (`none`, `fix` or `rerun`).
+
+By default only 🔴 findings block; `--severity important` makes 🟠 block too, and `--severity debt` requests fixes for 🔴, 🟠 and 🟡. A caller that identifies the tree by its own fingerprint passes it as `--reviewed-sha <value>` and reads it back in the verdict. Appendix and `unverified` findings never block. If any agent fails to return, the gate fails. See `references/phase-gate.md`.
 
 ## Use as a commit gate
 
@@ -115,7 +117,7 @@ The skill grew out of several years of daily use of Claude for code review on re
 - eval schema validation;
 - shellcheck;
 - 14 Python unit-test files;
-- 14 `tests/check-*.sh` doc gates.
+- 15 `tests/check-*.sh` doc gates.
 
 Behavior that exists only as instructions cannot be run headlessly, so each doc gate greps the docs for the key sentence. Each gate was checked by deleting that sentence on a scratch copy and confirming the gate fails.
 

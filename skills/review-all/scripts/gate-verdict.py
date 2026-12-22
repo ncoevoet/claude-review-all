@@ -17,10 +17,16 @@ source of the finding shape) via path import, since the filename's hyphen makes
 it non-importable by name.
 
 Output object (also written to --out):
-  { "pass", "severityFloor", "reviewedSha", "blockingCount",
-    "blocking": [{id, severity, confidence, file, line, title}],
+  { "pass", "action", "severityFloor", "reviewedSha", "blockingCount",
+    "blocking": [{id, severity, confidence, file, line, title,
+                  root_cause_key, impact, fix}],
     "summary": {critical, important, debt, suggested, question},
     "generated_at" }
+
+`blocking` is the fix request: each entry says where the defect is, what it breaks
+and how to repair it. `action` tells the caller what to do next: "none" (pass),
+"fix" (repair `blocking`, then gate again), "rerun" (coverage was partial and
+nothing blocks: there is nothing to repair, the review has to run again).
 
 Exit 0 = pass (nothing at/above floor). Exit 1 = blocked (>=1 blocking finding).
 Exit 2 = malformed input or bad arguments.
@@ -100,6 +106,9 @@ def build_verdict(findings, floor, reviewed_sha, ts, severities, partial=False):
                 "file": f["file"],
                 "line": f["line"],
                 "title": f["title"],
+                "root_cause_key": f["root_cause_key"],
+                "impact": f["impact"],
+                "fix": f["fix"],
             })
 
     # Fail-closed on partial coverage: a review that could not fully run (a
@@ -113,6 +122,7 @@ def build_verdict(findings, floor, reviewed_sha, ts, severities, partial=False):
         "reviewedSha": reviewed_sha,
         "partial": partial,
         "pass": len(blocking) == 0 and not partial,
+        "action": "fix" if blocking else "rerun" if partial else "none",
         "blockingCount": len(blocking),
         "blocking": blocking,
         "summary": summary,
