@@ -55,6 +55,7 @@ for call in 'plan\.py' 'finalize\.py collect' 'finalize\.py close'; do
   fi
 done
 need "$SKILL" 'finalize\.py put' "results submitted with put"
+need "$SKILL" 'A gate failure, a missing spec included, adds' "a missing spec is kept on its own proof"
 need "$REPORT" 'result\.json' "report rendered from result.json"
 need "$GATE" 'gate-verdict\.py < "<runDir>/export\.json"' "gate verdict read from export.json"
 need "$MENU" 'finalize\.py mark .*--status' "dismissals recorded by the script"

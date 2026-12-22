@@ -301,8 +301,10 @@ Don't use brittle filename-stem matching. Instead:
 
 For each NEW source file (status `A` in `<runDir>/files.txt`):
 1. Determine the expected test file location from its workspace's `testPattern`.
-2. Check existence with Glob.
+2. Check existence with `ls <expected path>`, its variants included, and keep the command and its exit code.
 3. Record: EXISTS / MISSING.
+
+A missing spec for a new file with public code is a gate failure: a 🔴 CRITICAL entry with category `missing-test` in the `gates` slot, with its provenance.
 
 ### Dependency Change Check
 
@@ -357,7 +359,7 @@ python3 scripts/finalize.py put --run-dir <runDir> --slot brief <<'BRIEF'
 BRIEF
 ```
 
-**`gates`** — one finding per failed gate, missing spec and runtime-probe defect, `[]` when there is none; the slot is required on every run. Fields as in `agents/_shared.md` → *Output*; take the category of `root_cause_key` from the list there, so that the entry merges with an agent's report of the same defect. A gate failure adds `"provenance": {"command", "exit", "at"}` and is tagged `confidence: VERIFIED`: it skips verification and is kept at 90. **That is earned by the exit code you recorded** — without provenance the finding goes to a verifier like any other.
+**`gates`** — one finding per failed gate, missing spec and runtime-probe defect, `[]` when there is none; the slot is required on every run. Fields as in `agents/_shared.md` → *Output*; take the category of `root_cause_key` from the list there, so that the entry merges with an agent's report of the same defect. A gate failure, a missing spec included, adds `"provenance": {"command", "exit", "at"}` and is tagged `confidence: VERIFIED`: it skips verification and is kept at 90. **That is earned by the exit code you recorded** — without provenance the finding goes to a verifier like any other.
 
 **`brief`** — `<project_profile>`: the global and module rules (Step 0.5), toolchain, change types, gate statuses, recent commit subjects, PR title and description. `<gate_results>` only when a gate ended `FAIL` or `TIMEOUT` — **Failures only**: a green run omits the block. Per failing gate, its provenance line followed by the failing output, truncated at **20 lines or 2 000 characters per gate and 4 000 characters total**, with `… (+N more lines)` marking any cut. Include the Spec Existence Check's MISSING list when non-empty.
 
