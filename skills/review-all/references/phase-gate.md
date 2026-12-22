@@ -33,7 +33,7 @@ Normal `/review-all` is interactive by design — Phase 4's menu is a *mandatory
 
    When blocked, follow it with one line per `blocking[]` entry — the fix request: `F3 🟡 src/x.ts:42 — <title> → <fix>`.
 
-   Do **not** open any menu, ask any question, or apply any fix (unless `--fix` was passed, below). The caller (CI / loop) reads the exit code + `gate-verdict.json` and decides what to do.
+   Do **not** open any menu, ask any question, or apply any fix (unless `--fix` was passed, below). The caller (CI / loop) reads `gate-verdict.json` and decides what to do. The exit code is the script's: a `claude -p` process ends with 0 on a blocked gate too, so a caller outside the session cannot rely on it.
 
 ## `gate --fix`
 
