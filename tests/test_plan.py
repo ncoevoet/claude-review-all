@@ -418,6 +418,17 @@ class TestHistoryAndFollowUp(RunCase):
         self.ok("close", report["runDir"])
         self.assertEqual(self.plan_raw("--follow-up", report["runDir"]).returncode, 2)
 
+    def test_follow_up_of_a_diff_file_starts_at_its_commit(self):
+        self.commit({"src/a.py": SOURCE})
+        tip = self.commit({"src/a.py": edited()})
+        report = self.plan("--diff-file", "-", "--tree", tip, stdin=self.git("diff", "HEAD~1") + "\n")
+        self.fill(report)
+        self.ok("collect", report["runDir"])
+        self.ok("close", report["runDir"])
+        self.write("src/a.py", edited(20, edited()))
+        follow = self.plan("--follow-up", report["runDir"])
+        self.assertEqual((follow["base"], list(self.plan_file(follow)["contentHashes"])), (tip, ["src/a.py"]))
+
 
 if __name__ == "__main__":
     unittest.main()

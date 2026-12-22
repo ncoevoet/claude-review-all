@@ -228,7 +228,7 @@ Call it once, after the scope prompts. Exit 2 names what is wrong with the argum
 
 | Field | Used by |
 |-------|---------|
-| `runDir` | every `finalize.py` call. `null` → the target is empty: say so and stop (gate mode: emit the verdict on `[]`) |
+| `runDir` | every `finalize.py` call. `null` → the target is empty: say so and stop (gate mode: emit the verdict on `[]`). After `--follow-up`, `null` means that no file changed since the run it follows: that run's verdict stands, and an empty one would be a false pass |
 | `counts`, `excluded`, `changeTypes`, `warnings` | Phase 0 heartbeat, `<project_profile>`, Phase 3 report |
 | `workspaces`, `skippedWorkspaces` | Phase 1: gate commands and test patterns per workspace, at most 4, those with the most changed files first |
 | `slots`, `skippedAxes` | Phase 2: one entry per agent to run, and why the other axes are absent |
@@ -357,7 +357,7 @@ python3 scripts/finalize.py put --run-dir <runDir> --slot brief <<'BRIEF'
 BRIEF
 ```
 
-**`gates`** — one finding per failed gate, missing spec and runtime-probe defect, `[]` when there is none; the slot is required on every run. Fields as in `agents/_shared.md` → *Output*. A gate failure adds `"provenance": {"command", "exit", "at"}` and is tagged `confidence: VERIFIED`: it skips verification and is kept at 90. **That is earned by the exit code you recorded** — without provenance the finding goes to a verifier like any other.
+**`gates`** — one finding per failed gate, missing spec and runtime-probe defect, `[]` when there is none; the slot is required on every run. Fields as in `agents/_shared.md` → *Output*; take the category of `root_cause_key` from the list there, so that the entry merges with an agent's report of the same defect. A gate failure adds `"provenance": {"command", "exit", "at"}` and is tagged `confidence: VERIFIED`: it skips verification and is kept at 90. **That is earned by the exit code you recorded** — without provenance the finding goes to a verifier like any other.
 
 **`brief`** — `<project_profile>`: the global and module rules (Step 0.5), toolchain, change types, gate statuses, recent commit subjects, PR title and description. `<gate_results>` only when a gate ended `FAIL` or `TIMEOUT` — **Failures only**: a green run omits the block. Per failing gate, its provenance line followed by the failing output, truncated at **20 lines or 2 000 characters per gate and 4 000 characters total**, with `… (+N more lines)` marking any cut. Include the Spec Existence Check's MISSING list when non-empty.
 

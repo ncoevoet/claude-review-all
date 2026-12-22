@@ -67,6 +67,8 @@ need "$GATE" 'severity critical\|important\|debt' "gate --fix refuses to apply o
 need "$GATE" '`applyRefused` in .* is not null' "gate --fix does not edit a tree it did not review"
 need "$GATE" 'Record an outcome for every entry' "an entry without an outcome stays blocking"
 need "$GATE" 'passed before the fixes and fails after them goes into the `gates` slot as `CRITICAL`' "a fix that breaks a gate stays blocked"
+need "$GATE" 'never emit one on `\[\]` here' "gate --fix does not pass on an empty follow-up"
+need "$SKILL" "that run's verdict stands" "an empty follow-up is not an empty target"
 need "$GATE" 'At most 2 fix rounds' "gate --fix terminates"
 need "$GATE" 'Never\*\*: commit, push, stage' "gate --fix leaves git alone"
 

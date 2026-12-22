@@ -603,6 +603,21 @@ class TestFollowUp(ReviewCase):
         _, carried, result = self.follow(second)
         self.assertEqual(carried, {"F3": "no outcome recorded"})
 
+    def test_a_fix_that_restores_the_base_leaves_no_diff_but_is_still_judged(self):
+        self.write("src/a.py", SOURCE)
+        self.mark("F1", "applied")
+        self.mark("F2", "manual", "--reason", "cross-file")
+        report, carried, _ = self.follow()
+        self.assertEqual((report["slots"], carried), ([], {"F2": "manual: cross-file"}))
+        self.assertEqual([entry["path"] for entry in report["workspaces"]], [""])
+        self.assertEqual([f["id"] for f in self.plan_file(report, "export.json")], ["F2"])
+
+    def test_nothing_edited_gives_no_run_to_judge(self):
+        self.write("src/a.py", edited())
+        report = self.plan("--follow-up", self.first["runDir"])
+        self.assertIsNone(report["runDir"])
+        self.assertIn("its verdict stands", " ".join(report["warnings"]))
+
     def test_the_run_followed_is_not_pruned(self):
         os.utime(os.path.join(self.first["runDir"], "plan.json"), (0, 0))
         self.follow()

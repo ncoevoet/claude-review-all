@@ -339,9 +339,10 @@ def follow_up_target(root, run_dir):
         raise PlanError(f"{run_dir} is not a finished run (plan.json and result.json are both needed)")
     if previous["repoRoot"] != root:
         raise PlanError(f"{run_dir} reviewed another checkout: {previous['repoRoot']}")
-    if not previous["base"]:
-        raise PlanError("the previous run reviewed a diff file: it has no base commit to compare the tree with")
-    target = {"kind": "follow-up", "label": f"follow-up of {previous['label']}", "base": previous["base"],
+    base = previous["base"] or previous["tree"]["sha"]
+    if not base:
+        raise PlanError("the previous run reviewed a diff file without its commit: there is nothing to compare the tree with")
+    target = {"kind": "follow-up", "label": f"follow-up of {previous['label']}", "base": base,
               "head": head_commit(root), "tree": {"kind": "worktree", "sha": None}}
     return target, previous, result
 
@@ -570,8 +571,9 @@ def build(args, diff_args):
                      for reason, count in selected["counts"]["excluded"].items() if count},
         "warnings": warnings,
     }
-    if not records:
-        report["warnings"].append("nothing to review: the target has no changed file")
+    if not records and not edited:
+        report["warnings"].append("no file changed since the run followed: its verdict stands" if previous
+                                  else "nothing to review: the target has no changed file")
         return report
 
     review_md = os.path.join(root, REVIEW_MD)
@@ -640,7 +642,8 @@ def build(args, diff_args):
         if os.path.exists(os.path.join(run_dir, leftover)):
             os.unlink(os.path.join(run_dir, leftover))
 
-    groups = Workspaces(root).group(paths)
+    # A fix that restores the base leaves no diff, and its workspace still has gate commands to run again.
+    groups = Workspaces(root).group(sorted({*paths, *edited}) if edited else paths)
     owner = {path: entry["path"] or "." for entry in groups["workspaces"] + groups["skipped"] for path in entry["files"]}
     dropped = {entry["path"]: entry["reason"] for entry in selected["excluded"]}
     write_atomic(os.path.join(run_dir, "files.txt"), "".join(

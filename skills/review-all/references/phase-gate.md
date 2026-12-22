@@ -45,7 +45,7 @@ Normal `/review-all` is interactive by design — Phase 4's menu is a *mandatory
 2. **Check that fixing is allowed.** `applyRefused` in `<runDir>/result.json` is not null → the working tree does not hold the reviewed code (a PR diff, a range that does not end at HEAD, a `--staged` target whose files also carry unstaged edits). Apply nothing, keep the verdict, and add `not fixed: <applyRefused>` to the summary line.
 3. **Apply every `blocking[]` entry** with the *Apply-fixes routine* of `phase-4-menu.md`, its *Guardrails* included: Read before Edit, one targeted edit, no new file. The full text of a finding is in `result.json`, under `findings` or `carried`.
 4. **Record an outcome for every entry**, also for those not applied: `finalize.py mark --run-dir <runDir> --id F<N> --outcome applied|manual|skipped|guardrail-blocked --reason "…"`, with `--path <file>` when the fix is in another file. An entry without an outcome counts as not fixed. No entry applied → the verdict stands; go to the summary line.
-5. **Review the edits.** `plan.py --repo <repoRoot> --follow-up <runDir>` prints a new `runDir` covering the edited files. Run Phase 1 on its `workspaces`, submit the `gates` and `brief` slots, then Phases 2 to 2.75 as usual. **A gate command that passed before the fixes and fails after them goes into the `gates` slot as `CRITICAL`**, whatever tier that failure normally gets: a fix that breaks the build must not end in a pass.
+5. **Review the edits.** `plan.py --repo <repoRoot> --follow-up <runDir>` prints a new `runDir` covering the edited files. It can have no `slots`, when the fixes restored the original code: go on all the same, because `close` is what checks the outcomes. `runDir: null` → no file changed, nothing was fixed, and the verdict stands; never emit one on `[]` here. Run Phase 1 on its `workspaces`, submit the `gates` and `brief` slots, then Phases 2 to 2.75 as usual. **A gate command that passed before the fixes and fails after them goes into the `gates` slot as `CRITICAL`**, whatever tier that failure normally gets: a fix that breaks the build must not end in a pass.
 6. **New verdict**, from the new `runDir`'s `export.json`, with the same `--severity` and `--out`. An earlier blocking finding is still in it, with its number, unless its outcome is `applied`, its file changed, and the follow-up did not raise it again.
 7. **Still `action: fix` → repeat from step 3 once more.** At most 2 fix rounds; after the second the verdict is final, whatever it says.
 
@@ -81,7 +81,7 @@ Phase 2's per-axis checkpoints (`phase-2-agents.md` → *Checkpoint resume*) app
   "blocking": [
     {"id": "F3", "severity": "CRITICAL", "confidence": 85,
      "file": "src/x.ts", "line": 42, "title": "unguarded null deref",
-     "root_cause_key": "null-deref:src/x.ts:load", "impact": "…", "fix": "…"}
+     "root_cause_key": "missing-null-check:src/x.ts:load", "impact": "…", "fix": "…"}
   ],
   "summary": {"critical": 1, "important": 0, "debt": 2, "suggested": 0, "question": 0}
 }
