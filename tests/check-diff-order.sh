@@ -14,9 +14,10 @@ ROOT="$(cd "$HERE/.." && pwd)"
 SKILL="$ROOT/skills/review-all/SKILL.md"
 AGENTS="$ROOT/skills/review-all/references/phase-2-agents.md"
 SCRIPT="$ROOT/skills/review-all/scripts/agent-order.py"
+PLAN="$ROOT/skills/review-all/scripts/plan.py"
 README="$ROOT/README.md"
 
-for f in "$SKILL" "$AGENTS" "$SCRIPT" "$README"; do
+for f in "$SKILL" "$AGENTS" "$SCRIPT" "$PLAN" "$README"; do
   [[ -f "$f" ]] || { echo "check-diff-order: missing file $f" >&2; exit 2; }
 done
 
@@ -38,11 +39,9 @@ need "$AGENTS" 'Hunks within a file are NEVER reordered' "never-reorder-hunks ru
 need "$AGENTS" 'Chunk composition is computed on the canonical .git. order first' "chunk-composition-canonical rule"
 need "$AGENTS" 'slice holds ≥ 3 files' "3-file threshold"
 need "$AGENTS" 'verifier is unaffected' "verifier order-independence"
-need "$AGENTS" 'blame. block moves with its file' "attached context travels with its file"
 
-# --- SKILL.md: the orchestrator actually calls it, once ---
-need "$SKILL" 'agent-order\.py' "SKILL.md calls the ordering script"
-need "$SKILL" 'ONCE with the union of changed files' "single call per review"
+# --- plan.py writes the slices, so it is what must apply the order ---
+need "$PLAN" 'agent-order' "plan.py applies the ordering script"
 need "$SKILL" 'hunks inside a file are never reordered' "SKILL.md restates the hunk rule"
 
 # --- the script itself keeps its two load-bearing properties documented ---

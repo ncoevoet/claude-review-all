@@ -1,6 +1,6 @@
 # Finding Lifecycle — `.claude/review-all/state.json`
 
-Loaded by `/review-all` Phase 2.5. Tracks each unique finding across runs so unchanged findings skip re-verification and stale findings auto-decay.
+Loaded by `/review-all` Phase 2.5. Tracks each unique finding across runs so unchanged findings skip re-verification and stale findings auto-decay. `finalize.py` reads and writes this file: `collect` applies rule 2, `close` rules 3–5, `mark` records dismissals. Never edit it by hand during a review.
 
 ## Contents
 
@@ -8,6 +8,7 @@ Loaded by `/review-all` Phase 2.5. Tracks each unique finding across runs so unc
 - [Schema](#schema)
 - [Status semantics](#status-semantics)
 - [Lifecycle rules (run by Phase 2.5)](#lifecycle-rules-run-by-phase-25)
+- [What a run may conclude](#what-a-run-may-conclude)
 - [Machine rejections vs. human dismissals](#machine-rejections-vs-human-dismissals)
 - [Migration from `snooze.json`](#migration-from-snoozejson)
 - [Interaction with `history.jsonl`](#interaction-with-historyjsonl)
@@ -19,7 +20,7 @@ Loaded by `/review-all` Phase 2.5. Tracks each unique finding across runs so unc
 
 ## Schema
 
-Path: `.claude/review-all/state.json` (location overridable via `.claude/review-all.json` key `stateFile`).
+Path: `.claude/review-all/state.json` (location overridable via `.claude/review-all.json` key `stateFile`). A review in a linked git worktree uses the main checkout's file, and its `history.jsonl`: all worktrees of a repository share one finding history. Writers take a lock next to the file.
 
 ```json
 {
@@ -37,6 +38,9 @@ Path: `.claude/review-all/state.json` (location overridable via `.claude/review-
       "fix_commit_sha": "<sha that resolved it, or null>",
       "snoozed_until": "<ISO timestamp, or null>",
       "miss_count": 0,
+      "score": 82,
+      "verdict": "keep|appendix|drop",
+      "wontfix_reason": "<why, when given; snoozed_reason likewise>",
       "verifier_version": 2
     }
   }
@@ -48,7 +52,7 @@ Path: `.claude/review-all/state.json` (location overridable via `.claude/review-
 | Status | Meaning | Set by |
 |--------|---------|--------|
 | `open` | Finding present in latest run, not suppressed | default on first sight |
-| `fixed` | Code at `file_line` changed AND finding no longer surfaced | Phase 2.5 transition: was `open`, not re-seen, code hash differs |
+| `fixed` | Code at `file_line` changed AND finding no longer surfaced | Phase 2.5 transition: was `open`, not re-seen, code hash no longer found near `file_line` |
 | `wontfix` | User explicitly dismissed in Phase 4 menu | Phase 4 user action |
 | `stale` | Not re-seen for 2+ consecutive runs while code unchanged | Phase 2.5 promotion: `miss_count >= 2` |
 | `snoozed` | Suppressed until `snoozed_until` | Phase 4 user action; replaces old `snooze.json` |
@@ -58,33 +62,42 @@ Path: `.claude/review-all/state.json` (location overridable via `.claude/review-
 
 1. **Load** `state.json`. If absent, treat as empty.
 2. **Before verification**, for each candidate finding:
+   - `code_hash` *matches current code at `file_line`* when the same seven lines are found there or, after lines were added or removed above, elsewhere in the file.
    - If status is `wontfix` and `code_hash` matches current code at `file_line` → drop without spending a verifier.
    - If status is `snoozed` and `snoozed_until` is in the future → drop.
    - If status is `rejected` AND `code_hash` matches current code at `file_line` AND the stored
      `verifier_version` equals the current `verifier.md` frontmatter `version` → drop without
      spending a verifier, **unless the candidate's severity is 🔴 CRITICAL** (see *Machine
      rejections* below). Log "skipped N previously-rejected findings".
-   - If status is `open` AND `last_seen_sha == HEAD` AND `code_hash` matches current code → reuse prior verdict (skip verifier). Log "reused state for N findings". This is the idempotent-re-run case (running `/review-all` twice on the same commit).
-3. **After verification**, for every kept/appendix finding (orchestrator-owned — needs per-finding metadata):
+   - If status is `open` AND `last_seen_sha == HEAD` AND `code_hash` matches current code AND severity and `verifier_version` are the same → reuse the stored `score` and `verdict` (skip verifier). Log "reused state for N findings". An entry without a stored score is verified again. This is the idempotent-re-run case (running `/review-all` twice on the same commit).
+3. **After verification**, for every kept/appendix finding:
    - If new key → insert as `open`, `first_seen_sha = HEAD`, `last_seen_sha = HEAD`, `miss_count = 0`.
-   - If existing → update `last_seen_sha = HEAD`, `last_seen_at`, `file_line`, `code_hash`, reset `miss_count = 0`.
-   - If existing AND status was `fixed` or `stale` → set status back to `open` and clear `fix_commit_sha` (regression: a resolved finding re-surfaced). `scripts/state-sweep.py` also performs this reopen for any seen-key it finds.
+   - If existing → update `last_seen_sha = HEAD`, `last_seen_at`, `file_line`, `code_hash`, `score`, `verdict`, reset `miss_count = 0`.
+   - If existing AND status was `fixed` or `stale` → set status back to `open` and clear `fix_commit_sha` (regression: a resolved finding re-surfaced).
    - For every finding a verifier returned as `drop`, insert or update its entry with
      `status: rejected`, the current `file_line`, `severity`, `code_hash`, `last_seen_sha = HEAD`,
      and the `verifier_version` that produced the drop. `unverified` verdicts are **not** recorded
      as rejected — they are open questions, not refutations.
-4. **Sweep** existing entries not re-seen in this run:
+4. **Sweep** existing entries not re-seen in this run (only those the run could have seen, see below):
    - `open` entry, `code_hash` no longer matches code at `file_line` (or file deleted) → transition to `fixed`, set `fix_commit_sha = HEAD`.
    - `open` entry, code still matches → increment `miss_count`. If `miss_count >= 2` → transition to `stale`.
    - `snoozed` entry, `snoozed_until` in the past → transition to `open` (resume normal lifecycle; will be re-evaluated next run that surfaces it).
-   - `rejected` entry, `code_hash` no longer matches → transition to `open` (clear `fix_commit_sha`). The code the verifier refuted is gone; the next run that surfaces a finding there re-adjudicates it from scratch.
-   - `wontfix` entry, `code_hash` no longer matches → transition to `open` (clear `fix_commit_sha`). Rationale: a code rewrite at the flagged location may have moved/altered the issue rather than fixed it; do not silently mark `fixed`. Next run that re-surfaces it will re-evaluate; if it does not re-surface, the normal `open`-sweep rules promote it to `fixed` or `stale`.
+   - `rejected` and `wontfix` entries are not swept. Their `code_hash` is compared when a run raises the finding again (rule 2): on changed code the dismissal no longer applies, the finding is verified from scratch, and a kept one becomes `open`. Sweeping them would let a branch that rewrote the code erase a dismissal that still holds on every other branch.
    - Time-bound fallback: for `open` entries only, if `last_seen_at` is older than 30 days → transition to `stale`. Prevents entries with `miss_count == 1` (or suppressed by `skipAgents`) from sitting around indefinitely. `snoozed` entries are NOT subject to this rule — their lifetime is bounded by `snoozed_until` (handled by the preceding `snoozed → open` transition), and a long snooze (e.g. 90 days) must not be silently promoted to `stale` at day 30.
-5. **Write** state back atomically (`Write` full file, do not append).
+5. **Write** state back atomically (whole file, under the lock).
 
-### Division of labor: script vs orchestrator
+## What a run may conclude
 
-`scripts/state-sweep.py` performs the **sweep** of existing entries (step 4) plus the `fixed`/`stale` → `open` regression reopen, given only the run's seen-keys (and optional changed-keys). It does **not** insert entries for brand-new `root_cause_key`s or recompute `code_hash`/severity/`file_line` — that is step 3, which stays in the orchestrator because it needs per-finding metadata the script is not handed. Run the script for the sweep, then have the orchestrator insert/refresh seen findings.
+Absence proves something only when the run looked. An unseen `open` entry is counted as missed, `fixed` or `stale` only when all of these hold; otherwise it merely ages (30 days):
+
+- **its file was reviewed** in this run, not excluded, outside the diff or outside `--paths`;
+- **its `last_seen_sha` is an ancestor of the reviewed HEAD** — an entry from another branch says nothing about this one, and the reverse;
+- **the run was complete** — a partial run marks nothing `fixed` or `stale`;
+- **the file was not edited since the review started**, so that a fix applied from the menu is not recorded against the commit that was reviewed.
+
+When the reviewed commit is not in the clone (a PR diff read from the host), there is no code to hash: state is neither read nor written, `mark --status` refuses, and only `history.jsonl` gets its lines.
+
+`scripts/state-sweep.py` holds the transitions of rule 4; `finalize.py` decides which entries it may touch.
 
 ## Machine rejections vs. human dismissals
 
@@ -95,7 +108,7 @@ spot (`README.md` → Pros/Cons).
 
 Three independent invalidations bound a `rejected` entry, and any one of them reopens it:
 
-1. **The code changed** at `file_line` — the sweep above transitions it to `open`.
+1. **The code changed** at `file_line` — the entry no longer matches, and the finding is verified again.
 2. **The verifier persona changed** — the entry stores the `verifier_version` that produced the
    drop, and Step 2.5.0 honours it only on an exact match. A `verifier.md` frontmatter bump
    therefore invalidates every machine rejection in the file at once, exactly as it invalidates
@@ -112,7 +125,7 @@ deleting the entry (or the file) is the escape hatch.
 
 Each one-shot migration is identified by a string id stored in the top-level `migrations` array. Before running a migration, check membership; after running, append its id and write atomically. Re-runs are no-ops.
 
-`snooze-v1` migration. Run BOTH passes every invocation — they are independent and the cleanup pass must remain reachable after the migration is recorded.
+`snooze-v1` migration. `close` runs both passes every time — they are independent and the cleanup pass must remain reachable after the migration is recorded.
 
 1. **Cleanup pass** (runs first, every invocation): if `"snooze-v1"` ∈ `migrations` AND `.claude/review-all/snooze.json` still exists → delete `snooze.json`. Then go to step 5.
 2. **Migration pass**: if `"snooze-v1"` ∈ `migrations` → skip steps 3–4 (already migrated).
@@ -122,7 +135,7 @@ Each one-shot migration is identified by a string id stored in the top-level `mi
 
 ## Interaction with `history.jsonl`
 
-`history.jsonl` keeps its current append-only role for audit + recurrence detection. The recurrence escalation rule in `phase-2.5-verification.md` still uses it — `state.json` does NOT replace history, it complements it.
+`history.jsonl` keeps its current append-only role for audit + recurrence detection. The recurrence escalation rule in `phase-2.5-verification.md` (3 distinct HEADs) still uses it — `state.json` does NOT replace history, it complements it.
 
 ## Code hash computation
 

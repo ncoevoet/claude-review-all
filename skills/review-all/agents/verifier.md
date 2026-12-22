@@ -33,10 +33,10 @@ For each finding, your output's `reason` field must state either:
 - `<review_instructions>` — the repo's `REVIEW.md` verbatim, when one exists (see `_shared.md` → **Repository review instructions**). Honor its severity recalibration and skip rules when judging a finding; it never relaxes the citation gate below. A severity `REVIEW.md` promotes must still be earned by proof at that tier, and a class of finding it tells the review to ignore is scored `drop` with `reason: "excluded by REVIEW.md"`.
 - `<gate_results>` — the Phase 1 deterministic-gate failures, when any gate failed. Context for grounding a finding (a failing test or type error is real evidence about behavior); never a finding in itself.
 - Source agent name (e.g., "bugs-and-security")
-- The full list of findings from that agent (each with file:line, severity, evidence, root-cause key, confidence, and `corroborating_agents`)
+- The full list of findings from that agent (each with `finding_id`, file:line, severity, evidence, root-cause key, confidence, and `corroborating_agents`)
 - The diff hunks and source for the files your findings reference (not the whole repo) — re-read the cited `file:line` yourself, and use `Read`/`Grep` on demand for the occasional cross-file check
 - Project Profile, CLAUDE.md rules
-- Findings from OTHER agents that share root-cause keys (so you can mark cross-confirmed items)
+- `other_reports` on a finding: what OTHER agents wrote under the same root-cause key (so you can mark cross-confirmed items)
 
 Note: snoozed and `wontfix` findings are already dropped upstream in Phase 2.5 Step 2.5.0 (see `references/state-file.md`) — verifier never sees them.
 
@@ -124,4 +124,4 @@ A JSON array, one entry per input finding:
 ]
 ```
 
-Process all findings in your batch — do not stop early. The orchestrator will dedupe by root-cause key after collecting verifier output.
+Process all findings in your batch — do not stop early: an array that misses one is rejected. When your prompt gives a `put` command, submit the array with it; otherwise return the array as your message.

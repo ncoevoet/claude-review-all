@@ -1,6 +1,6 @@
 # Phase 3 — Unified Report
 
-Loaded by `/review-all` Phase 3. Synthesizes verified findings into a structured markdown report read in a terminal by the engineer who wrote the diff. Optimize for **fast triage**: the reader should learn in one line whether anything blocks merge, then act on each must-fix finding without re-investigating it.
+Loaded by `/review-all` Phase 3. Renders `<runDir>/result.json` into a structured markdown report read in a terminal by the engineer who wrote the diff. Optimize for **fast triage**: the reader should learn in one line whether anything blocks merge, then act on each must-fix finding without re-investigating it.
 
 ## Contents
 
@@ -36,7 +36,7 @@ Helps the user calibrate findings.
 
 ## Numbering
 
-Number findings continuously across all sections (Finding 1, 2, 3…) for Phase 4 reference. **Mandatory**: every finding — Critical, Important, Debt, Suggested, Questions, AND Appendix — MUST be prefixed with `**Finding N**:` using a single global counter. The Phase 4 menu's ID ranges and its `Other` expression (`#N` syntax) depend on this. Never omit the number, never reset between sections, never reuse a number.
+Number findings continuously across all sections (Finding 1, 2, 3…) for Phase 4 reference. **Mandatory**: every finding — Critical, Important, Debt, Suggested, Questions, AND Appendix — MUST be prefixed with `**Finding N**:` using a single global counter. The Phase 4 menu's ID ranges and its `Other` expression (`#N` syntax) depend on this. Never omit the number, never reset between sections, never reuse a number. The numbers are the `id`s of `result.json` (`F1` → Finding 1); do not renumber them.
 
 ## Severity-letter emphasis
 
@@ -60,7 +60,7 @@ Two tiers of detail. **This applies to every section, not just the first one**: 
 - **Impact** — one sentence: what breaks and for whom. Not a restatement of the title.
 - **Fix** — one concrete, minimal **suggested** fix (say "suggested", not "the fix"). Show a code/diff snippet only when the fix is unambiguous; for multi-file or design-level fixes give a short "to fix:" instruction instead of a misleadingly precise patch.
 - **Evidence** — only the load-bearing source lines (~3–8), fenced and language-tagged. Not the whole function.
-- **Flagged independently by N agents** — render when the finding's `corroborating_agents` (from `dedupe.py`) is ≥ 2, naming them: `Flagged independently by 3 agents (bugs-and-security, performance, api-contract)`. Omit the line entirely at 1. The count is the reader's trust signal — it says how many personas arrived at this root cause on their own — but it is not itself proof; verification already decided the finding belongs here.
+- **Flagged independently by N agents** — render when the finding's `corroborating_agents` (in `result.json`) is ≥ 2, naming them: `Flagged independently by 3 agents (bugs-and-security, performance, api-contract)`. Omit the line entirely at 1. The count is the reader's trust signal — it says how many personas arrived at this root cause on their own — but it is not itself proof; verification already decided the finding belongs here.
 
 **Optional (🟡 Debt, 🔵 Suggested, ⚪ Questions)** — one line each, no Impact/Fix/Evidence block:
 `**Finding N**: `file:line` — <failure mode + concrete identifier>`. If a tier has many entries, lead with the count.
@@ -89,7 +89,7 @@ So the initial report on a diff with 3 blockers reads `Merge-readiness: 0% — 0
 
 ## Change-type buckets
 
-The Summary's **Files Changed** line breaks the diff down by `git` change type (Added/Modified/Deleted/Renamed), computed in Phase 0.8 via `git diff --name-status`. This is informational AND calibrates scrutiny (SKILL.md Rule 7): newly **Added** code gets the strictest bar (no established-convention cover), **Deleted** code gets downstream-breakage scrutiny. Omit any bucket whose count is 0 to keep the line short (e.g. `12 files (+3 new · ~9 modified; +210, -44)`).
+The Summary's **Files Changed** line breaks the diff down by `git` change type (Added/Modified/Deleted/Renamed), the `changeTypes` counts printed by `plan.py`. This is informational AND calibrates scrutiny (SKILL.md Rule 7): newly **Added** code gets the strictest bar (no established-convention cover), **Deleted** code gets downstream-breakage scrutiny. Omit any bucket whose count is 0 to keep the line short (e.g. `12 files (+3 new · ~9 modified; +210, -44)`).
 
 ## Report Template
 
@@ -111,6 +111,7 @@ The Summary's **Files Changed** line breaks the diff down by `git` change type (
 - **Agents run**: {list — append ` (♻️ resumed from checkpoint)` to each axis that was not re-spawned}
 - **Agents skipped**: {axis — reason, comma-separated; omit the line when every axis ran}
 - **Files excluded**: N (reason a×i, reason b×j) {omit the line when N is 0}
+- **Verified by orchestrator**: {axes} {omit the line when `verifiedByOrchestrator` is empty: a verifier agent checked everything}
 
 ♻️ Resumed from checkpoint: {axes} — same HEAD, same diff, same personas; not re-run this session. {omit this line entirely when nothing resumed}
 
@@ -172,6 +173,8 @@ The **Provenance** column is mandatory for the three runnable gates and must sho
 <!-- review-all-severity: {"critical":C,"important":I,"debt":D,"suggested":S,"question":Q} -->
 ```
 
+Copy the last line from `result.json` → `tally`.
+
 ## Section rules
 
 - **An empty must-fix section is a valid, trust-building outcome.** If Critical/Important are empty, the Verdict says "✅ No must-fix issues found" and each empty section says "None found." Do NOT pad with low-severity findings to look thorough.
@@ -183,8 +186,8 @@ The **Provenance** column is mandatory for the three runnable gates and must sho
 - **Quota overflow is surfaced, not silent**: when a per-agent quota or the global SUGGESTED/QUESTION cap truncates a tier, append `+N more <tier> (capped)` to that section instead of dropping silently — the reader must know coverage was capped, not assume the tier was empty.
 - **Unverified findings never merge into a severity tier.** A `unverified` verdict renders only in the 🔬 section with its `needs_observation`, never as 🔴/🟠 and never silently dropped. The Verdict line counts must-fix as 🔴+🟠 only, so unverified items do not block merge — but they must remain visible, because the alternative is stating an unobserved claim as fact or losing a real lead. When the section is non-empty, append `+N unverified` to the Verdict line.
 - **The report's own prose is subject to the citation gate.** The Intent, Summary, and Gate sections are assertions like any finding: they must be traceable to a command you ran or a line you read. The verifier's citation discipline (`verifier.md` step 2) exists because unbacked claims mislead — that reasoning does not stop applying at the section boundary. Do not describe behaviour in the Summary that no finding established.
-- **Nothing is dropped silently.** Step 0.8's pre-dispatch selection removes files from the review before any agent sees them — binary, secret paths, generated/vendor/lock output, and single files over `maxFileDiffBytes`. Every one of those appears in the **Files excluded** count, grouped by its typed reason (`7 (generated×4, binary×2, too_large×1)`). When the count is over 5, list the paths under the Summary as a one-line-per-file block so the reader can contest an exclusion; at or under 5, name them inline. A reviewer who does not know a file was skipped cannot tell a clean review from an incomplete one, and this layer's whole risk is exactly that confusion.
-- **A skipped axis states its reason.** `Agents skipped: 10-a11y-i18n — no files with class ui or i18n, 06-security-deep-dive — no files with class security`. Use the `reason` string `select-agents.py` returned verbatim; never write "not applicable". An absent axis and a *failed* axis look identical to a reader otherwise, and Phase 2.75 already owns the failure wording — this line is for the deliberate case.
+- **Nothing is dropped silently.** Step 0.8's selection removes files from the review before any agent sees them — binary, secret paths, generated/vendor/lock output, and single files over `maxFileDiffBytes`. Every one of those appears in the **Files excluded** count, grouped by its typed reason (`7 (generated×4, binary×2, too_large×1)`). When the count is over 5, list the paths under the Summary as a one-line-per-file block so the reader can contest an exclusion; at or under 5, name them inline. A reviewer who does not know a file was skipped cannot tell a clean review from an incomplete one, and this layer's whole risk is exactly that confusion.
+- **A skipped axis states its reason.** `Agents skipped: 10-a11y-i18n — no files with class ui or i18n, 06-security-deep-dive — no files with class security`. Use the `reason` strings of `skippedAxes` verbatim; never write "not applicable". An absent axis and a *failed* axis look identical to a reader otherwise, and Phase 2.75 already owns the failure wording — this line is for the deliberate case.
 - **Both lines carry their N.** `Files excluded: 0` is omitted, but `Files excluded: 7` with no breakdown is not acceptable — a number that cannot be attributed reads the same as a number nobody checked.
 - **Resumed axes are named, never implied.** When any axis was reused from a Phase 2 checkpoint instead of re-spawned, mark it in the **Agents run** list and add exactly one line under the Summary: `♻️ Resumed from checkpoint: <axes> — same HEAD, same diff, same personas; not re-run this session.` One line, whatever the count. The findings are as valid as a fresh pass (the key guarantees identical input), but the reader is entitled to know which conclusions were reached in this session — the same reason a gate row carries provenance. Omit the line entirely when nothing resumed.
 - **Machine-readable tally**: the report's final line is an HTML comment `<!-- review-all-severity: {"critical":…,"important":…,"debt":…,"suggested":…,"question":…} -->` so CI and scripts can parse per-tier counts (e.g. with `jq`) and gate on them. **Emit it on every run, including one where every count is zero** — a consumer cannot distinguish "no findings" from "the line was dropped", so an omitted tally reads as a broken run. It must be the comment itself: the Verdict line and the Phase 3 heartbeat both carry the same numbers in prose, and neither is parseable. **Nothing follows it** — no sign-off, no remark about the run, no note on what was skipped. In a non-interactive run (no Phase 4 menu) it is the last line of the output; commentary appended after it is the observed failure mode, not a hypothetical one. Emitting it remains **mandatory**; `scripts/severity-tally.py` exists for the consumer that receives a report without it, recovering the counts from the `**Findings**:` summary line or from the section entries and naming which source answered. That is a repair on the reading side, never a licence to omit the comment — a recovered tally is labelled `summary`/`sections` precisely so a rising omission rate stays visible.

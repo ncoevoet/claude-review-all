@@ -49,7 +49,7 @@ Detection: read `package.json` `devDependencies`/`dependencies` for `playwright`
 If available:
 
 1. Determine routes to probe. Start with `/`. If the diff touches files under a discoverable routes directory (`src/routes`, `src/pages`, `src/app/**/page.{tsx,jsx}`, Angular route configs), map changed files to URL paths and include them.
-2. Create the per-run screenshot directory: `mkdir -p .claude/review-all/shots/<HEAD-sha>` (and `.claude/review-all/shots/pending-baseline` if step 4 will fire). Phase 0.9 only creates the top-level `.claude/review-all/` dir — nested subdirs are Phase 1.5's responsibility.
+2. Create the per-run screenshot directory: `mkdir -p .claude/review-all/shots/<HEAD-sha>` (and `.claude/review-all/shots/pending-baseline` if step 4 will fire). Nested subdirs are Phase 1.5's responsibility.
 3. For each route, headless-screenshot to `.claude/review-all/shots/<HEAD-sha>/<route-slug>.png` via a one-shot Node script the orchestrator writes to a temp file. Reuse the project's installed Playwright/Puppeteer.
 4. Detect a pixel-diff lib in `package.json` (`pixelmatch`, `odiff-bin`, `looks-same`, `resemblejs`, or Playwright's built-in `toHaveScreenshot`). If none present → skip the diff (still write the new shot); log `Runtime probe: visual diff SKIPPED (no pixel-diff lib)`. Do NOT byte-compare PNGs — headless renders differ byte-wise across runs (metadata, compression) even when pixels match, producing constant false positives.
 5. If a pixel-diff lib is present AND `.claude/review-all/shots/baseline/<route-slug>.png` exists → run the diff. Differences > `visualDiffThresholdPct`% of pixels (default `1.0`) → emit one 🔵 SUGGESTED finding (`confidence: VERIFIED`) per route, attaching both image paths.
@@ -66,4 +66,4 @@ Configurable via `.claude/review-all.json` keys `runtimeProbe`, `runtimeRoutes`,
 ## Output integration
 
 - Step 1 findings: standard Phase 1 gate row labelled `Runtime`.
-- Step 2 findings: enter the normal finding pipeline at Phase 2.5 with `confidence: VERIFIED` (skip verification).
+- Step 2 findings: submit them in the `gates` slot with the Phase 1 failures (SKILL.md → *Submit the Results and the Brief*), without `provenance`: a pixel difference is an observation, not a failed gate.

@@ -12,14 +12,13 @@ Normal `/review-all` is interactive by design — Phase 4's menu is a *mandatory
 
 1. **Phases 0.0 → 2.75 run exactly as in a normal review.** Discovery, deterministic gates (Phase 1), optional runtime probe (1.5), parallel heuristic agents (Phase 2), dedupe + batch verification (Phase 2.5), and the completion gate (Phase 2.75). No behavioural change — gate mode reuses all of it. Honor every config key (`verifierModel`, `skipAgents`, timeouts, etc.).
 2. **Resolve the severity floor.** `--severity <floor>` argument if given, else config key `gateSeverityFloor` (default `critical`). See `config-keys.md`.
-3. **Assemble the gateable finding set.** Take only the **main-report KEPT findings** — verdict `keep` AND Phase 2.5 score ≥ 75. **Exclude the appendix** (score 50–74): a borderline, lower-confidence guess must never block a loop. **Exclude every `unverified` finding regardless of its score**: the verdict marks a runtime/data/rendering claim that nobody observed (`verifier.md` → *The `unverified` verdict*), and a score does not promote it out of that bucket. Gate mode is a blocking oracle — an unobserved claim cannot carry that weight, and it is reported to humans in the 🔬 section instead. Each finding is reduced to the export shape:
+3. **The gateable finding set is `<runDir>/export.json`**, written by `finalize.py close`; never assemble it by hand. It holds only the **main-report KEPT findings** — verdict `keep` AND Phase 2.5 score ≥ 75 — and, in a follow-up, the earlier ones not shown to be resolved. **Exclude the appendix** (score 50–74): a borderline, lower-confidence guess must never block a loop. **Exclude every `unverified` finding regardless of its score**: the verdict marks a runtime/data/rendering claim that nobody observed (`verifier.md` → *The `unverified` verdict*), and a score does not promote it out of that bucket. Gate mode is a blocking oracle — an unobserved claim cannot carry that weight, and it is reported to humans in the 🔬 section instead. Each finding is reduced to the export shape:
    `{ "id", "severity", "file", "line", "root_cause_key", "title", "confidence", "impact", "fix" }`
-   (this is exactly what `scripts/export-findings.py` `normalize()` accepts, and what `gate-verdict.py` consumes).
-   `impact` and `fix` are required here: the verdict is the caller's fix request, and a blocking entry without a `fix` cannot be acted on. `severity` is the **verified** one, before any recurrence escalation — being seen before never turns a gate red.
-4. **Determine partial coverage.** If Phase 2.75 surfaced a `⚠️ PARTIAL REVIEW` (an agent or verifier never returned cleanly after its one retry), the review could not fully run. Pass `--partial` so the verdict **fails closed** — "couldn't verify" is treated as "not done", never as a green gate.
-5. **Emit the verdict.** Pipe the assembled findings array to:
+   `impact` and `fix` are always present: the verdict is the caller's fix request, and a blocking entry without a `fix` cannot be acted on. `severity` is the **verified** one, before any recurrence escalation — being seen before never turns a gate red.
+4. **Determine partial coverage.** If Phase 2.75 surfaced a `⚠️ PARTIAL REVIEW` (an agent or verifier never returned cleanly after its one retry; `partial: true` in `close`'s output), the review could not fully run. Pass `--partial` so the verdict **fails closed** — "couldn't verify" is treated as "not done", never as a green gate.
+5. **Emit the verdict.**
    ```bash
-   echo "$KEPT_FINDINGS_JSON" | python3 scripts/gate-verdict.py \
+   python3 scripts/gate-verdict.py < "<runDir>/export.json" \
      --severity "${gateSeverityFloor:-critical}" \
      --out "${gateVerdictFile:-.claude/review-all/gate-verdict.json}" \
      --reviewed-sha "${reviewedShaArgument:-$HEAD_SHA}" \
@@ -48,6 +47,8 @@ Gate mode runs Phases 0–2.75 unchanged, so a repo's `REVIEW.md` (SKILL.md Step
 ## State & history
 
 Gate mode still runs Phase 2.5's `state.json` lifecycle sweep and appends to `history.jsonl` (it is a real review). Idempotent re-runs on the same SHA reuse prior verdicts via the normal state-reuse fast path. This means a loop that re-invokes the gate on an unchanged tree pays near-zero verifier cost.
+
+Gate mode needs `python3`: without it, stop with a message and exit code 2 — never hand-write a verdict.
 
 Phase 2's per-axis checkpoints (`phase-2-agents.md` → *Checkpoint resume*) apply unchanged, and headless runs are where they pay most: a scheduled or CI gate that is cancelled mid-Phase-2 resumes the axes that had already returned instead of re-spawning all ten, provided HEAD, the diff, the personas and `REVIEW.md` are identical.
 

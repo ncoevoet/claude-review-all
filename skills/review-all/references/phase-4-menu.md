@@ -67,15 +67,15 @@ No menu lists these — the user names them in `Other` (or in a later message). 
 
 | Request | Action |
 |---------|--------|
-| **Export findings (JSON + SARIF)** — `export` | Run `scripts/export-findings.py` → write `review-<iso>.json` + `review-<iso>.sarif` to `outputDir` for CI ingestion |
+| **Export findings (JSON + SARIF)** — `export` | Pipe `<runDir>/export.json` to `scripts/export-findings.py` → write `review-<iso>.json` + `review-<iso>.sarif` to `outputDir` for CI ingestion |
 | **Create a ticket** — `ticket #N` (or several IDs) | [Create a ticket/issue from a finding](#create-a-ticketissue-from-a-finding), confirmation-gated |
 | **Generate tests** — `tests #N` | [Generate tests for a finding](#generate-tests-for-a-finding), confirmation-gated |
 | **Ask a question** — `ask #N <question>` | [Ask a follow-up question about a finding](#ask-a-follow-up-question-about-a-finding) |
 | **Deep-dive** — `deep-dive #N` | Spawn focused agent (`subagent_type: general-purpose`, `model: opus`, `effort: xhigh`) that returns full callers/callees, root-cause analysis, 2-3 fix strategies with tradeoffs |
 | **Post to PR** — `post to PR` | Only when a PR exists for the current branch (probe `gh pr view`): comment the report with `gh pr comment` — show the body and confirm first |
-| **Snooze** — `snooze #N` | Ask reason + expiry → upsert in `stateFile` with `status: snoozed`, `snoozed_until: <expiry>` (see `state-file.md`) |
-| **Wontfix** — `wontfix #N` | Ask reason → upsert in `stateFile` with `status: wontfix` and current `code_hash` (see `state-file.md`) |
-| **Re-run review on the fixed code** — `re-run` | Only after a fix step succeeded: re-execute Phase 1 + 2 + 2.5 + 3 on the now-modified tree |
+| **Snooze** — `snooze #N` | Ask reason + expiry → `finalize.py mark --run-dir <runDir> --id F<N> --status snoozed --until <date\|<N>d> --reason "…"` |
+| **Wontfix** — `wontfix #N` | Ask reason → `finalize.py mark --run-dir <runDir> --id F<N> --status wontfix --reason "…"` |
+| **Re-run review on the fixed code** — `re-run` | Only after a fix step succeeded: a new review of the now-modified tree, from Step 0.8 on, with a target that includes the working tree |
 | **Fix by agent** — `fix <agent-id>` | Apply-fixes routine over every 🔴/🟠/🟡/🔵 finding raised by that agent (🔵 alone: the `S` expression) |
 | Save report — `save` | Write to `outputDir/review-<iso-timestamp>.md` |
 | Generate patch — `patch` | Unified diff of the fixes, not applied — user runs `git apply` later |
@@ -102,7 +102,7 @@ Reached via Primary → **Triage one-by-one**. A guided loop that walks each fin
   - `Dismiss…` — open Round 2.
   - `Stop triage` — end the pass now (findings not yet visited are left untouched).
   - The question text carries the `Other` hint: `ask`, `ticket`, `tests` for THIS finding run the matching action, then return to THIS finding's Round 1 (so the user can ask, then still fix).
-- **Round 2 (`Dismiss…`)** — single-select, ≤4: `Snooze` (ask reason + expiry → `state.json` upsert `status: snoozed`, `snoozed_until`) / `Wontfix` (ask reason → `state.json` upsert `status: wontfix` + current `code_hash`) / `Back`. Both reuse the exact `state-file.md` upsert semantics — no new schema. Snooze/Wontfix advance to the next finding; `Back` returns to THIS finding's Round 1.
+- **Round 2 (`Dismiss…`)** — single-select, ≤4: `Snooze` (ask reason + expiry → `finalize.py mark --status snoozed --until …`) / `Wontfix` (ask reason → `finalize.py mark --status wontfix`) / `Back`. Same commands as the free-text actions. Snooze/Wontfix advance to the next finding; `Back` returns to THIS finding's Round 1.
 
 **Termination & safety:** the queue is finite; each finding is visited at most once in Round 1; only `Fix this` / `Skip → next` / a dismissal advance, `Stop triage` and `Done with triage` exit — so no finding is re-queued and the loop always terminates. After the pass, print a compact [Fix Results](#fix-results) table for the findings that got `Fix this`. If ≥1 fix applied AND all post-fix gates pass → run the [auto-delta](#auto-delta-after-successful-apply-fixes) once, then re-present the primary menu.
 
@@ -155,12 +155,14 @@ Reached via the primary menu's fix options, an `Other` expression, `fix <agent-i
 | `fix <agent-id>` | every 🔴/🟠/🟡/🔵 finding raised by that agent |
 | Triage `Fix this` | the single finding selected |
 
+**When `result.json` has `applyRefused`** (the working tree does not hold the reviewed code): apply nothing, say why, and offer `patch` or `export` instead.
+
 For each finding in the chosen scope (file-then-line order):
 1. **Mandatory — never skip**: `Read` the target file before `Edit`. The Edit tool rejects writes without a prior Read in the same session, so skipping guarantees `<tool_use_error>File has not been read yet</tool_use_error>`. Re-Read for every fix even on adjacent lines and even if the file was Read earlier in the same apply batch — earlier Edits invalidate the cached read state.
 2. Apply the fix using `Edit` — use the "Fix" text from the finding.
 3. If the fix can't be a single targeted Edit (cross-file, new file, architectural) → record as `manual follow-up`, do NOT attempt.
 4. If `Edit` returns `String to replace not found` → record as `manual follow-up: code drifted since review-time` and move on. Do NOT retry on a guessed string — the evidence string is frozen at review-time, the file may have moved on (especially during multi-fix batches where earlier fixes shifted line numbers).
-5. Record per-finding outcome: `applied` / `manual follow-up` / `skipped (code changed)` / `guardrail-blocked`.
+5. Record per-finding outcome: `applied` / `manual follow-up` / `skipped (code changed)` / `guardrail-blocked`, with `finalize.py mark --run-dir <runDir> --id F<N> --outcome applied|manual|skipped|guardrail-blocked [--reason "…"]`. Add `--path <file>` when the fix is in another file than the finding. A follow-up review reads these: a finding without a recorded outcome counts as not fixed.
 
 After all edits, re-run Phase 1 gates against the modified tree, then print this block under the `## Fix Results` heading:
 
@@ -191,8 +193,8 @@ After any non-terminal choice — a completed fix, a finished triage pass, or an
 
 When apply-fixes (a primary fix option, an `Other` expression, `fix <agent-id>`, or Triage) completes AND **all** post-fix gates pass (Typecheck ✅ + Lint ✅ + Tests ✅, ignoring any gate that was N/A or SKIP before fixes), the orchestrator runs a scoped **delta review** before re-presenting the menu:
 
-- Scope = the just-edited files only (the actual fix target set, not the original review target).
-- Phases run: 1 → 2 (parallel agents on the narrow slice) → 2.5 (verify) → 3 (delta report).
+- Scope = the just-edited files only (the actual fix target set, not the original review target): `plan.py --repo <root> --follow-up <runDir>` finds them and prints a new `runDir`.
+- Phases run: 1 → 2 (parallel agents on the narrow slice) → 2.5 (verify) → 3 (delta report). Finding numbers continue where the first report stopped; `carried` lists the earlier findings not shown to be resolved, with the reason.
 - Delta report appended to the existing report under a new `## Post-fix delta` section. No new file written.
 - **Also auto-offer "Generate tests for a finding"** for any just-fixed finding whose source file gained no co-located test — surface it as a one-line suggestion before re-opening the menu.
 - The primary menu then re-opens; its `Other` hint now offers `re-run` (Re-run review on the fixed code) for the full target if the user wants the broader pass.

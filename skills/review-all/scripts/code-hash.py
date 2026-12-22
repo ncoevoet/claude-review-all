@@ -32,6 +32,32 @@ import sys
 CONTEXT_LINES = 3
 
 
+def split_lines(data):
+    """Lines of a file's bytes; None (no such file) and an empty file differ only in the caller."""
+    return data.decode("utf-8", "surrogateescape").split("\n") if data is not None else []
+
+
+def window_hash(lines, line):
+    start = max(0, line - 1 - CONTEXT_LINES)
+    end = min(len(lines), line + CONTEXT_LINES)
+    window = "\n".join(lines[start:end])
+    return hashlib.sha256(window.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def locate(lines, line, digest):
+    """Line the stored window sits on now, or None when that code is gone.
+
+    Code above a finding moves it without changing it, so a mismatch at the stored
+    line is followed by a search. Only a full window with exactly one match counts:
+    one cut by the file's edge, or a duplicated block, could be somebody else's code.
+    """
+    if window_hash(lines, line) == digest:
+        return line
+    candidates = range(CONTEXT_LINES + 1, len(lines) - CONTEXT_LINES + 1)
+    found = [n for n in candidates if window_hash(lines, n) == digest]
+    return found[0] if len(found) == 1 else None
+
+
 def anchored(repo_root, file_line):
     path, _, line_s = file_line.rpartition(":")
     if not path or not line_s.isdigit():
@@ -39,15 +65,11 @@ def anchored(repo_root, file_line):
         sys.exit(2)
     target = os.path.join(repo_root, path)
     try:
-        with open(target, encoding="utf-8", errors="surrogateescape") as f:
-            lines = f.read().split("\n")
+        with open(target, "rb") as f:
+            lines = split_lines(f.read())
     except OSError:
-        return hashlib.sha256(b"").hexdigest()
-    line = int(line_s)
-    start = max(0, line - 1 - CONTEXT_LINES)
-    end = min(len(lines), line + CONTEXT_LINES)
-    window = "\n".join(lines[start:end])
-    return hashlib.sha256(window.encode("utf-8", "surrogateescape")).hexdigest()
+        lines = []
+    return window_hash(lines, int(line_s))
 
 
 def anchorless(file_line, severity, root_cause_key):

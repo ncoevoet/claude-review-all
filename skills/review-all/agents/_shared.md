@@ -137,14 +137,14 @@ For any pattern you're about to flag, check if it exists in 5+ unchanged files. 
 
 ## CodeGraph usage
 
-The orchestrator resolves codegraph MCP tool names at runtime (see SKILL.md Step 0.7) and passes a `codegraphTools` map to each agent. Reference tools symbolically:
+Tools for structural questions in this run:
 
 - `${codegraphTools.callers}` — find what calls a function (impact analysis)
 - `${codegraphTools.callees}` — find what a function calls
 - `${codegraphTools.impact}` — see what's affected by changing a symbol
 - `${codegraphTools.search}` — find symbols by name
 
-The orchestrator substitutes each `${codegraphTools.X}` placeholder with the host-qualified tool name (e.g. `codegraph:codegraph_callers` or `mcp__codegraph__codegraph_callers`) before spawning you. If `codegraphTools` is empty, those tools are unavailable for this run — fall back to `Grep` / `git grep` and do not abort the review. This matters most for the DRY, Bugs, Security, and API/Contract agents.
+The names are filled in before you read this. A line that reads "not available" means that tool does not exist in this run — fall back to `Grep` / `git grep` and do not abort the review. This matters most for the DRY, Bugs, Security, and API/Contract agents.
 
 ## Exploration budget
 
@@ -184,3 +184,27 @@ report fewer, better-evidenced findings rather than padding with things you coul
 The one carve-out is the evidence discipline in **Claim classes** above: when a claim needs a
 runtime, data or rendering proof, gathering that proof is never "over budget". Budget constrains
 *searching*, never *verifying*.
+
+## Output
+
+This section applies when your prompt names a run directory and a slot. Otherwise return what your prompt asks for.
+
+Submit one JSON array, `[]` when you found nothing, with the `put` command of your prompt. One object per finding, with exactly these fields:
+
+| Field | Value |
+|---|---|
+| `id` | any label unique in your array |
+| `root_cause_key` | `<category>:<file>:<symbol>`, the same for the same defect whoever finds it |
+| `severity` | `CRITICAL`, `IMPORTANT`, `DEBT`, `SUGGESTED` or `QUESTION` |
+| `confidence` | `VERIFIED`, `HIGH` or `MEDIUM` |
+| `claim_class` | `static`, `runtime`, `data` or `rendering` |
+| `file`, `line` | repo-relative path; line number in the new version, or `null` when no single line applies |
+| `title` | the failure mode, naming the real identifier |
+| `impact` | one sentence: what breaks, for whom |
+| `evidence` | the source lines that prove it, verbatim |
+| `fix` | one concrete, minimal change |
+| `pre_existing` | optional, `true` only under one of the two escapes above |
+
+There are no other fields. What your persona asks for beyond them (a CWE, an attack scenario, a smell type, consumers) goes into `evidence`, `impact` or `fix`.
+
+Write the array through the quoted heredoc of the command, never through a temporary file. The script names each invalid field; correct the array and submit again. When the command itself is denied, return the array as your whole final message.

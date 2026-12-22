@@ -84,7 +84,7 @@ Run it from the directory the review was invoked in. It composes `preflight.sh` 
 | `jq`   | optional | parse JSON inline via Read instead |
 | `curl` | optional | Phase 1.5 runtime probe is skipped |
 | `rsync` | optional | only the manual installer (`make install`) uses it — the review flow never requires it |
-| `python3` | optional | `dedupe.py` / `state-sweep.py` / `export-findings.py` / `gate-verdict.py` need it. If missing → dedupe + state sweep degrade to LLM-side grouping, the Export action is unavailable, and gate mode must fail with an explicit message (its verdict JSON comes from `gate-verdict.py`). The rules cache always MISSes, and gates use the root toolchain instead of the changed files' workspaces. |
+| `python3` | optional | `plan.py` and `finalize.py` run the review. If missing → plan, dedupe and verify by hand, with no resume and no finding history (`references/phase-2-agents.md` → *Without python3*); the Export action is unavailable, the rules cache always MISSes, and gate mode must fail with an explicit message. |
 
 Downstream phases MUST consult `toolchain.available` before invoking a tool. Never assume.
 
@@ -102,23 +102,22 @@ If `$ARGUMENTS` begins with `gate` OR contains the `--ci` flag → **gate mode**
 
 Otherwise parse `$ARGUMENTS`.
 
-| Argument | Action |
-|----------|--------|
-| empty | Check for uncommitted changes (`git diff --name-only` + `git diff --cached --name-only`). If any → review them. Else → review current branch vs its merge-base with the default branch (`git merge-base HEAD <default>`). If on default branch with no changes → review last commit. |
-| `--staged` | Only staged changes |
-| `--unstaged` | Only unstaged changes |
-| `last commit` | `HEAD~1..HEAD` |
-| `last N commits` | `HEAD~N..HEAD` |
-| `vs <branch>` or `branch...HEAD` | Compare current to merge-base with `<branch>` |
-| `<sha1>..<sha2>` | That range |
-| `PR #N` or `#N` | `gh pr diff N` (also fetch `gh pr view N` for title/description) |
-| file paths | Restrict review to those files (compute their diff vs HEAD) |
-| `--paths a/b,c/d` | Path-include filter — restrict resolved diff to files whose path begins with any listed prefix. Composes with any other form (e.g. `PR #42 --paths apps/web,libs/shared`). |
-| `--exclude x,y` | Path-exclude filter — drop files whose path begins with any listed prefix from the resolved diff. Composes with any other form (e.g. `--exclude vendor,build`). |
+| Argument | Reviews | Target for `plan.py` (Step 0.8) |
+|----------|---------|----------------------------------|
+| empty, with uncommitted changes (`git status --porcelain`) | staged, unstaged and new files | `--untracked -- HEAD` |
+| empty, on a branch | the branch since its merge-base with the default branch | `-- <default>...HEAD` |
+| empty, on the default branch | the last commit | `-- HEAD~1..HEAD` |
+| `--staged` | only staged changes | `-- --cached` |
+| `--unstaged` | only unstaged changes | `--` |
+| `last commit`, `last N commits` | those commits | `-- HEAD~N..HEAD` |
+| `vs <branch>` or `branch...HEAD` | the current branch since its merge-base with `<branch>` | `-- <branch>...HEAD` |
+| `<sha1>..<sha2>` | that range | `-- <sha1>..<sha2>` |
+| `PR #N` or `#N` | the pull request; `gh pr view N --json title,body,headRefOid` gives its intent and head | `gh pr diff N \| python3 scripts/plan.py … --diff-file - --tree <headRefOid>`; without `--tree` when that commit is not in the clone |
+| file paths | those files, against HEAD | `-- HEAD -- <files>` |
 
-`--paths` and `--exclude` are post-resolution filters: parse the rest of the arguments first, compute the candidate file list, then apply include then exclude. Each filter accepts a comma-separated list of path prefixes (no globs — keep parsing simple).
+`--paths a/b,c/d` (keep only) and `--exclude x,y` (drop) compose with every form above, e.g. `PR #42 --paths apps/web,libs/shared`. Each takes comma-separated path prefixes, no globs; pass them to `plan.py` unchanged.
 
-**Multi-workspace interactive scope prompt**: after applying any explicit `--paths`/`--exclude`, if resolved file list still exceeds 50 files AND touches more than one top-level workspace root, prompt once via `AskUserQuestion` (`multiSelect: true`) with the detected roots as options and "Review all" as the default. Workspace root detection (in priority order):
+**Multi-workspace interactive scope prompt**: list the target's files (`git diff --name-only`, `gh pr diff N --name-only`). After applying any explicit `--paths`/`--exclude`, if the list still exceeds 50 files AND touches more than one top-level workspace root, prompt once via `AskUserQuestion` (`multiSelect: true`) with the detected roots as options and "Review all" as the default. Workspace root detection (in priority order):
 
 1. `package.json` `workspaces` field (npm/yarn workspaces, pnpm via `pnpm-workspace.yaml`).
 2. `nx.json` + `apps/`/`libs/` layout (Nx).
@@ -131,8 +130,8 @@ Skip the prompt when ≤50 files OR only one workspace root is touched. Never au
 
 - `"Review full range (N commits, M files)"` — proceed with the merge-base diff as-is. **Default / Recommended**.
 - `"Last 5 commits only"` — re-resolve as `HEAD~5..HEAD`.
-- `"Since last review-all run"` — re-resolve from the most recent `historyFile` entry's `last_seen_sha`, fall through to merge-base if no history.
-- `"Uncommitted/staged only"` — re-resolve to `--unstaged`+`--staged`.
+- `"Since last review-all run"` — re-resolve as `<head>..HEAD` from the `head` of the last `historyFile` line, fall through to merge-base if there is none.
+- `"Uncommitted/staged only"` — re-resolve as `--untracked -- HEAD`.
 
 Skip this prompt when an explicit non-empty argument (`last N commits`, `vs <branch>`, `PR #N`, file paths, `--staged`, `--unstaged`) was passed — user already declared intent. Skip on the default branch with no commits ahead. The 20-commits / 200-files thresholds are configurable via `.claude/review-all.json` keys `scopePromptCommits` and `scopePromptFiles` (default 20 / 200; set to `0` to disable the prompt).
 
@@ -197,7 +196,7 @@ Two halves with different cache behavior:
 
 **Module rules** (never cached — always read fresh): module-level `CLAUDE.md` in directories of changed files. The set depends on the diff, so caching them under a diff-independent key would serve module X's rules to a review of module Y.
 
-**Review instructions — `REVIEW.md`** (never cached — always read fresh): if a `REVIEW.md` exists at the repository root, read its raw text and carry it VERBATIM into Phase 2 as the `<review_instructions>` block. Do NOT summarize, extract, reword, or truncate it, and do NOT expand `@`-imports (unlike `CLAUDE.md`, referenced files are not pulled in — whatever the repo owner wants enforced must be written in the file itself). It is deliberately excluded from the rules cache: the cache exists only to skip the LLM *extraction* pass over `CLAUDE.md`, and verbatim injection has no extraction cost — caching it would add a staleness surface and buy nothing. Absent file → omit the block entirely. Report it on the Phase 0 heartbeat (`REVIEW.md loaded (N lines)`); when it exceeds 10 KB, add a one-line warning that it is injected into every agent and verifier prompt and is worth trimming (soft guideline: ≤150 lines).
+**Review instructions — `REVIEW.md`** (never cached — always read fresh): if a `REVIEW.md` exists at the repository root, carry it VERBATIM into Phase 2 as the `<review_instructions>` block — `plan.py` does so by putting its path first in every agent and verifier prompt. Do NOT summarize or reword it in the brief, and do NOT expand `@`-imports (unlike `CLAUDE.md`, referenced files are not pulled in — whatever the repo owner wants enforced must be written in the file itself). It is deliberately excluded from the rules cache: the cache exists only to skip the LLM *extraction* pass over `CLAUDE.md`, and verbatim injection has no extraction cost — caching it would add a staleness surface and buy nothing. Absent file → omit the block entirely. Report it on the Phase 0 heartbeat (`REVIEW.md loaded (N lines)`, from `reviewMd`); when it exceeds 10 KB, add a one-line warning that every agent and verifier reads it and that it is worth trimming (soft guideline: ≤150 lines).
 
 ### Step 0.6 — Detect Test Patterns
 
@@ -211,65 +210,41 @@ If Step 0.0 reported `codegraphIndex: false` → set `toolchain.codegraphTools =
 
 1. Probe the live tool registry (e.g. via `ToolSearch` query `codegraph` or by inspecting the deferred-tool list surfaced to the orchestrator).
 2. Build a `toolchain.codegraphTools` map keyed by capability: `{ callers, callees, impact, search, context, node }`. Each value is the fully-qualified tool name as it appears in the current host.
-3. Persist into the Project Profile. Agent personas reference these via `${codegraphTools.callers}` etc.; the orchestrator substitutes the concrete name into each agent prompt before spawning.
+3. Pass it to `plan.py` as `--codegraph` (JSON). Agent personas reference these via `${codegraphTools.callers}` etc.; the script puts the concrete name into each prompt.
 4. If the probe returns no codegraph tools → `toolchain.codegraphTools = {}`. Agents that asked for codegraph fall back to grep without erroring.
 
 This makes the skill portable across MCP namespaces and survives codegraph-server renames without code edits.
 
-### Step 0.8 — Gather Changes
+### Step 0.8 — Plan the Run
 
-- Get changed file list and full diff for the resolved review target
-- **Classify each changed file by change type** via `git diff --name-status <range>` (statuses `A`/`M`/`D`/`R`/`T`). Store the per-file type and the bucket counts (Added/Modified/Deleted/Renamed) in the Project Profile under `changeTypes`. (The Spec Existence Check already uses `--diff-filter=A` — this is the same data, gathered once.) Feeds the Phase 3 "Files Changed" buckets and the Phase 2 scrutiny weighting (Rule 7).
-- `git log --oneline -10` for recent commit format context
-- If reviewing a PR: include the PR title/description as intent context
-- Build a per-file slice of the diff (for diff-slicing in Phase 2)
-- Store everything as internal Project Profile (do NOT print to user yet)
-
-**Deterministic pre-dispatch selection.** Before anything is sliced, run the selector over the changed-file list. It is a pure function — no git, no LLM, no filesystem walk — so a dry run and the real run consume one answer instead of each deriving their own:
+One call turns the target into a run directory: which files are reviewed, in which workspaces, by which agents, with which prompt. It reads the config, `REVIEW.md` and the finding history itself.
 
 ```bash
-echo "$FILE_RECORDS_JSON" | python3 scripts/select-files.py \
-  --exclude "<--exclude prefixes>" --paths "<--paths prefixes>" \
-  --max-file-diff-bytes <maxFileDiffBytes> \
-  --extra-classes '<extraFileClasses as JSON, omit when {}>'
+python3 scripts/plan.py [--paths a,b] [--exclude x,y] [--codegraph '<Step 0.7 map as JSON>'] <target from Step 0.1>
 ```
 
-`$FILE_RECORDS_JSON` is one record per changed file — `{"path", "status", "insertions", "deletions", "bytes"}` — built from `git diff --numstat` (binary files report `-`/`-`, which becomes `null`) plus `--name-status` for the status letter and the per-file slice size for `bytes`.
+Call it once, after the scope prompts. Exit 2 names what is wrong with the arguments or the config: correct it, never work around it. Keep the JSON it prints; every later phase uses it:
 
-Output: `{"reviewable", "excluded", "counts"}`. Store all three in the Project Profile.
+| Field | Used by |
+|-------|---------|
+| `runDir` | every `finalize.py` call. `null` → the target is empty: say so and stop (gate mode: emit the verdict on `[]`) |
+| `counts`, `excluded`, `changeTypes`, `warnings` | Phase 0 heartbeat, `<project_profile>`, Phase 3 report |
+| `workspaces`, `skippedWorkspaces` | Phase 1: gate commands and test patterns per workspace, at most 4, those with the most changed files first |
+| `slots`, `skippedAxes` | Phase 2: one entry per agent to run, and why the other axes are absent |
 
-- **`reviewable`** is the set every later phase works from. Each entry carries its `classes` (`code`, `data`, `test`, `ui`, `i18n`, `contract`, `security`, `docs`) — Phase 2 spawns on these, not on prose pattern-matching. `code` means source that executes; `data` is structured configuration (JSON, YAML, TOML) and exists so an added `package.json` does not trigger the test-quality axis.
-- **`excluded`** carries a typed `reason` per file — `binary`, `secret`, `user_rule`, `generated`, `too_large` — and the `pattern` that caused it.
+`<runDir>/files.txt` lists every reviewed file with its status and workspace. Also gather, for the brief: `git log --oneline -10`, and the PR title/description when reviewing a PR.
 
-The gate order is load-bearing and lives in `scripts/select-files.py`: **secret paths are checked ahead of the user rules**, so no `--paths` include can admit a credential file and no `--exclude` can claim one under a softer reason. Patterns live in `scripts/file-classes.json`.
-
-**Three exclusions this project deliberately does NOT make**, against the grain of comparable tools:
+**What it excludes.** `excluded` groups the files left out by reason — `binary`, `secret`, `user_rule`, `generated`, `too_large`. Secret paths are checked ahead of the user rules, so no `--paths` include can admit a credential file. Three exclusions this project deliberately does NOT make:
 
 - test files are *classified* (`test`), never dropped — they are the entire subject of agent `08-test-quality`;
 - `.md` is reviewable, because documentation that contradicts the diff is a finding this skill is expected to catch;
-- **deleted files stay reviewable.** A tool that reviews new content for defects is right to drop them; this skill is not that tool. Rule 7 gives Deleted files downstream-breakage scrutiny, and a deletion whose consumer is unchanged is a diff consisting of nothing *but* the deletion — dropping it would make the breakage invisible rather than cheap.
+- **deleted files stay reviewable**: Rule 7 gives them downstream-breakage scrutiny, and a deletion whose consumer is unchanged is a diff of nothing *but* the deletion.
 
-**Resolve the workspaces.** Gate commands belong to the workspace that owns the changed files, not to the repository root — a monorepo with a `pom.xml` at the top must not answer a web-app change with `mvn test`:
+A file removed from a review silently is the failure mode of this layer, so the counts go on the Phase 0 heartbeat and into the report.
 
-```bash
-git diff --name-only <resolved range> -- <filtered file list> | python3 scripts/workspaces.py --root "<repoRoot>" --files -
-```
+`python3` missing (Step 0.0) → follow **`references/phase-2-agents.md`** → *Without python3* for the rest of the run.
 
-Output: `{"workspaces": [{"path", "files", "toolchain", "testPattern"}], "skipped": [{"path", "files", "reason"}]}`. This replaces the first guess of Step 0.0 for Phase 1, the Spec Existence Check and the project profile. At most 4 workspaces get gates, those with the most changed files first; the rest come back in `skipped`. `python3` missing → keep the toolchain from Step 0.0.
-
-**Report what was dropped.** The excluded counts go on the Phase 0 heartbeat and into the Phase 3 report (`references/phase-3-report.md`). A file removed from a review silently is the failure mode this layer risks introducing, so it is never silent.
-
-`python3` missing (Phase 0.0) → selection self-skips: every changed file is reviewable and every axis spawns, exactly as before. Like checkpointing, it is an optimization and never a correctness dependency.
-
-### Step 0.9 — Ensure Output Directories Exist, Write Rules Cache on MISS
-
-Before any later phase writes, create the directories used by this orchestrator (idempotent — only run once per invocation).
-
-```bash
-mkdir -p .claude/cache .claude/reports .claude/review-all
-```
-
-Without this, the first `Write` to `.claude/review-all/history.jsonl`, `.claude/review-all/state.json`, or `.claude/review-all/shots/...` on fresh repo crashes.
+### Step 0.9 — Write the Rules Cache on MISS
 
 If Step 0.0 reported a cache MISS and Step 0.5 extracted rules, store them — the script computes the hashes and writes the file, never write it by hand:
 
@@ -323,8 +298,8 @@ Don't use brittle filename-stem matching. Instead:
 
 ### Spec Existence Check
 
-For each NEW source file (`git diff --diff-filter=A`):
-1. Determine expected test file location using the Project Profile's test-pattern.
+For each NEW source file (status `A` in `<runDir>/files.txt`):
+1. Determine the expected test file location from its workspace's `testPattern`.
 2. Check existence with Glob.
 3. Record: EXISTS / MISSING.
 
@@ -355,8 +330,6 @@ Hard rules:
 - **Never infer one gate's result from another.** Passing tests do not imply a passing typecheck (most test runners strip types without checking them); a clean lint does not imply a clean build.
 - **Template compilation is not covered by a plain typecheck.** In template-based frameworks (Angular, Vue SFC, Svelte), `tsc --noEmit` does not validate templates. A change to a template needs the framework compiler (build or dev-server rebuild) before any gate may read PASS.
 
-Findings from gate failures are tagged `confidence: VERIFIED` — skip the verification phase. **This tag is earned by the exit code you recorded**, and applies only to gates whose provenance shows a command run this session.
-
 ---
 
 ## Phase 1.5: Runtime Probe (optional)
@@ -369,14 +342,45 @@ Self-skipping: in `auto` mode runs only when dev-server port is open, UI files a
 
 ---
 
+## Submit the Results and the Brief
+
+After Phase 1.5, hand both to the run. Reviewers read them from the run directory; nothing is pasted into a prompt.
+
+```bash
+python3 scripts/finalize.py put --run-dir <runDir> --slot gates <<'JSON'
+[ … ]
+JSON
+python3 scripts/finalize.py put --run-dir <runDir> --slot brief <<'BRIEF'
+<project_profile> … </project_profile>
+<gate_results> … </gate_results>
+BRIEF
+```
+
+**`gates`** — one finding per failed gate, missing spec and runtime-probe defect, `[]` when there is none; the slot is required on every run. Fields as in `agents/_shared.md` → *Output*. A gate failure adds `"provenance": {"command", "exit", "at"}` and is tagged `confidence: VERIFIED`: it skips verification and is kept at 90. **That is earned by the exit code you recorded** — without provenance the finding goes to a verifier like any other.
+
+**`brief`** — `<project_profile>`: the global and module rules (Step 0.5), toolchain, change types, gate statuses, recent commit subjects, PR title and description. `<gate_results>` only when a gate ended `FAIL` or `TIMEOUT` — **Failures only**: a green run omits the block. Per failing gate, its provenance line followed by the failing output, truncated at **20 lines or 2 000 characters per gate and 4 000 characters total**, with `… (+N more lines)` marking any cut. Include the Spec Existence Check's MISSING list when non-empty.
+
+Gate output is a **lead, not a finding**: the failure is already reported from the `gates` slot, so reviewers use it to locate the underlying defect and report *that*, with their own evidence. Never restate gate output as a finding.
+
+---
+
 ## Phase 2: Heuristic Analysis — Parallel Agents
 
-**Goal**: Deep analysis across non-overlapping concern domains. Launch ALL applicable agents IN PARALLEL.
+**Goal**: Deep analysis across non-overlapping concern domains. Launch ALL planned agents IN PARALLEL.
 
-Read `references/phase-2-agents.md` (sibling of this file) for diff-slice mapping, spawn conditions, chunking, timeout/retry rules. The agent personas are all named below so they stay one-hop-deep from SKILL.md (per the Skills spec's "keep references one level deep" rule) — but **naming them is not reading them**. Read `agents/_shared.md` and `agents/verifier.md` always; read a numbered persona only once the selector below has returned `spawn: true` for that axis. Reading the four conditional personas for a diff that spawns none of them costs this orchestrator ~13 K characters that are then re-billed on every remaining turn of the session.
+`plan.py` decided who runs: spawn one agent per entry of `slots` whose `status` is `spawn`, all in one message, and nothing else. An axis in `skippedAxes` is absent for the `reason` given there; carry it to the report. Conditions, slices, chunking and retry rules are in **`references/phase-2-agents.md`** (sibling of this file).
 
-- `agents/_shared.md` — severity tiers, 3-question gate, quotas, auto-drop list, `codegraphTools` substitution. ALL agents inherit this.
-- `agents/verifier.md` — Phase 2.5 verifier persona (referenced again from Phase 2.5; loaded here so it is reachable one-hop from SKILL.md).
+Every spawn has the same two-line prompt, with the slot's `prompt` path:
+
+```
+Read <prompt> completely and follow it. It lists the files to read, in order, and the command that submits your findings.
+Do the work yourself; do NOT spawn sub-agents.
+```
+
+**Never read the personas, the rule packs or the slices yourself.** The prompt file points the agent at them, with the quota and codegraph placeholders already filled; read into *your* context they are re-billed on every remaining turn. (Measured on one project before this: 418 K characters of personas pulled into the orchestrator, one bundle 13 times.) They are, for reference:
+
+- `agents/_shared.md` — severity tiers, 3-question gate, quotas, auto-drop list, output format. ALL agents inherit this.
+- `agents/verifier.md` — Phase 2.5 verifier persona.
 - `agents/01-standards.md` — Standards & Clarity
 - `agents/02-bugs-security.md` — Bugs & Security
 - `agents/03-dry-smells.md` — DRY & Code Smells
@@ -388,120 +392,54 @@ Read `references/phase-2-agents.md` (sibling of this file) for diff-slice mappin
 - `agents/09-api-contract.md` — API & Contract (conditional)
 - `agents/10-a11y-i18n.md` — A11y & i18n (conditional)
 
-**The spawn set is computed, not judged.** Feed Step 0.8's selector output to the agent selector and spawn exactly what it returns:
+**Spawn contract — every spawn names its model, its effort and its type.** Spawn each agent as a **fresh** subagent (`subagent_type: general-purpose`; never a context-inheriting type such as `fork` — the prompt file must be the agent's ONLY framing) and pass an **explicit `model` and an explicit `effort`**, copied from the slot. An omitted `model` silently inherits the parent session's tier; an omitted `effort` is not "inherit this skill's `effort: high`" — that frontmatter binds only the turn the skill was invoked in, and a later spawn runs at the session's effort (`medium` by default). The values come from the persona's frontmatter `model:` and `effort:`, with `agentEffort` overrides applied; an agent whose persona declares no `model` (e.g. one added via `extraAgents`) spawns at `sonnet`. No `effort:` (an `extraAgents` persona) → `high`. Verifiers and Step 2.5b-vote passes take `verifierModel` and `verifierEffort`. **The same contract binds every Phase 4 spawn** — Deep-dive at `opus` / `xhigh` unless `agentEffort.deep-dive` overrides it, Ask-a-question at `sonnet` / `medium`, the test generator at `sonnet` / `high`, named at each spawn site in `references/phase-4-menu.md`. Rationale per axis in `references/phase-2-agents.md` → **Model per axis** and **Effort per axis**.
 
-```bash
-echo "$SELECT_FILES_JSON" | python3 scripts/select-agents.py \
-  --extra "<extraAgents>" --skip "<skipAgents>"
-```
+**Checkpoint resume — never re-run an axis that already finished.** A slot with `status: resumed` already holds the findings of an interrupted run: do **NOT** spawn it. The run key covers HEAD, the exact diff bytes of the resolved, FILTERED diff, the agent personas + `SKILL.md` + rule packs, and `REVIEW.md`/`.claude/review-all.json` — change any of them and nothing resumes. An agent that timed out, errored, returned malformed output or never submitted has stored nothing, so its slot runs again; an empty findings array is a legitimate result and resumes like any other. To force a full re-run, delete `runDir` before planning.
 
-Output: `{"agents": {"<id>": {"spawn", "files", "reason"}}, "rule_packs": {"<pack>.md": [paths]}, "counts"}`.
-
-Spawn every axis with `spawn: true` and give it the `files` listed for it — that IS its slice. Spawn nothing with `spawn: false`; carry its `reason` to the Phase 3 report so a reader sees *why* an axis is absent rather than wondering whether it failed. The conditions themselves (which class gates which axis) live in `references/phase-2-agents.md` → **Agents to spawn**, and the class patterns in `scripts/file-classes.json`.
-
-This replaces a judgment call with a computation. The conditional axes previously carried their own `**Only spawn this agent if** …` text, which can only take effect *after* the agent is already running — a backend-only diff still paid four spawns to be told there was nothing to review. Those persona lines remain as a fallback for a manually spawned agent, but the orchestrator no longer relies on them.
-
-`python3` missing → spawn the full set as before.
-
-**Spawn contract — every spawn names its model, its effort and its type.** Spawn each agent as a **fresh** subagent (`subagent_type: general-purpose`; never a context-inheriting type such as `fork` — the persona plus the blocks below must be the agent's ONLY framing, and an inheriting spawn re-pays this orchestrator's whole context) and pass an **explicit `model` and an explicit `effort`**. Never spawn without either: an omitted `model` silently inherits the parent session's tier, which pins mechanical axes to the same expensive tier as the bug hunters.
-
-The tier is declared per axis in the persona's own frontmatter `model:` field (`agents/<id>.md`) — read it when you read the persona and pass it verbatim. An agent whose persona declares no `model` (e.g. one added via `extraAgents`) spawns at `sonnet`. Full table and rationale in `references/phase-2-agents.md` → **Model per axis**; the split is `opus` for axes whose findings are behavioral claims (bugs, security deep dive, API contract, performance) and `sonnet` for axes that match code against a known shape (standards, DRY, consistency, simplification, test quality, a11y/i18n). Verifiers are unchanged — they already spawn with an explicit model, the `verifierModel` config tier (default `haiku`), and that includes the Step 2.5b-vote adversarial passes. **The same contract binds every Phase 4 spawn** — Deep-dive at `opus`, Ask-a-question and the test generator at `sonnet`, named at each spawn site in `references/phase-4-menu.md`; no spawn anywhere in this skill omits its `model`.
-
-The effort is declared the same way, in the persona's frontmatter `effort:` field — pass it verbatim as the Agent `effort` parameter, unless `.claude/review-all.json` → `agentEffort` names that persona id, in which case pass the override. No `effort:` (an `extraAgents` persona) → `high`. Verifiers and Step 2.5b-vote passes take `verifierEffort` (default `high`); Phase 4 spawns name theirs at the spawn site (Deep-dive `xhigh` unless `agentEffort.deep-dive` overrides it, Ask-a-question `medium`, test generator `high`). An `agentEffort` value that is not one of `low`/`medium`/`high`/`xhigh`/`max` is ignored with a one-line warning, and the spawn uses its default level — never pass an unknown level to the Agent tool, or both the spawn and its retry fail. Omitting `effort` is not "inherit this skill's `effort: high`": that frontmatter binds only the turn the skill was invoked in, and every spawn after a background completion or a menu answer lands in a new turn at the session's effort (`medium` by default). Rationale per axis in `references/phase-2-agents.md` → **Effort per axis**.
-
-**Checkpoint resume — never re-run an axis that already finished.** Once the spawn set is final (spawn conditions + `extraAgents`/`skipAgents`), ask the checkpoint store what is already done:
-
-```bash
-git diff <resolved range> -- <filtered file list> | python3 scripts/checkpoint.py load --head "$(git rev-parse HEAD)" --dir <checkpointDir>
-```
-
-**Pipe the resolved, FILTERED diff** — the exact bytes the agents will review, after `--paths`/`--exclude` and the multi-workspace scope prompt (Step 0.1). Never the raw range: two runs over the same range under different `--paths` must not share a key. For a `PR #N` target, pipe `gh pr diff N` through the same filter. Pipe it — never inline the diff text in the command. Output: `{"runKey", "checkpointDir", "resumed": {"<axis>": {"savedAt", "findings"}}, "ignored": [...]}`. For every axis in `resumed`, do **NOT** spawn it — take its `findings` as that agent's return, and mark it resumed for the Phase 3 report. Spawn the remaining axes normally. `ignored` lists checkpoints written under a different key; `load` has already deleted them, so they need no mention.
-
-The key covers HEAD, the exact diff bytes, the agent personas + `SKILL.md`, and `REVIEW.md`/`.claude/review-all.json` — change any of them and every checkpoint is stale, so a resumed axis is provably the same review rather than a similar one. There is no partial match. To force a full re-run, delete the checkpoint directory.
-
-**Checkpoint on return.** As each agent returns (Phase 2, before dedupe), persist it:
-
-```bash
-echo "$AGENT_FINDINGS_JSON" | python3 scripts/checkpoint.py save \
-  --run-key "<runKey from load>" --axis "<agent id, e.g. 02-bugs-security>" --head "$HEAD_SHA" --dir <checkpointDir>
-```
-
-- Save only a **complete, well-formed** return. An agent that timed out, errored, returned malformed output, or — when chunked — has any chunk missing is NOT checkpointed: a partial axis must re-run, never resume. Checkpoint a chunked agent once, after merging all its chunks.
-- An empty findings array is a legitimate result — save `[]`. Re-running an axis that correctly found nothing is exactly the waste this exists to stop.
-- Save findings **as returned** — pre-dedupe, pre-verification. This store is independent of `state.json` (which tracks per-finding lifecycle across *different* diffs) and the two must stay so.
-- Writes are atomic, one file per axis, so a run killed mid-write leaves the previous file intact.
-- `python3` missing (Phase 0.0) → checkpointing self-skips: spawn every axis as before. It is an optimization, never a correctness dependency.
-
-**Load each persona once, with `Read`, and reuse the text.** `_shared.md` is read once per run and
-reused for every spawn; each `agents/<id>.md` is read once for the agent it describes — and only for
-an agent that is actually being spawned. Never shell
-out to `cat`/`sed` to collect them, and never re-read one you already hold — the text does not
-change during a run, and whatever you pull in stays resident in *your* context and is re-billed on
-every remaining turn of the session, on top of the copy each agent gets.
-
-> Measured on one project: **91 orchestrator Bash calls against `review-all` paths, 418 K chars
-> (~116 K tokens)**, including the same `cat` of a persona bundle repeated **13×** at 8.6 K chars
-> and another **10×** at 10.5 K. Four of the twenty most expensive Bash results in the whole
-> corpus were these. Re-reading a persona is pure loss: it buys nothing and is charged twice.
-
-For each agent you spawn: pass its persona + `_shared.md` (concatenated) + the diff slice as the prompt. Wrap each part in XML tags so the agent parses the prompt unambiguously (Anthropic prompt-structuring best practice for prompts that mix instructions with variable inputs). **Canonical block order** — same in every agent prompt and in the Phase 2.5 verifier prompt, blocks marked `?` omitted when empty or absent:
+**What each prompt contains.** **Canonical block order** — same for every agent and verifier, blocks marked `?` omitted when empty or absent:
 
 ```
 <review_instructions>?  <persona>  <shared_rules>  <language_rules>?  <project_profile>  <gate_results>?  <previously_dismissed>?  <diff>
 ```
 
-`<review_instructions>` carries the repo's `REVIEW.md` verbatim (Step 0.5) and leads the prompt because it is the highest-priority input; its precedence over persona and shared rules — and the evidence-discipline carve-out it may not override — are stated in `agents/_shared.md`. Before spawning, substitute these placeholders in the concatenated text:
-- `${codegraphTools.X}` — from the runtime-resolved map from Step 0.7.
-- `${quota.debt}` / `${quota.suggested}` / `${quota.question}` — from config keys `quotaDebt` (default `5`), `quotaSuggested` (default `3`), `quotaQuestion` (default `2`) in `.claude/review-all.json`. Config value of `0` disables that per-agent quota.
-
-**Phase 1 gate failures — `<gate_results>`.** When any Phase 1 gate ended `FAIL` or `TIMEOUT`, pass its output to every agent and to the Phase 2.5 verifier as a `<gate_results>` block. **Failures only** — a green run omits the block entirely, so the common path pays nothing (pass/skip status already rides in `<project_profile>`). Per failing gate: one header line in the Phase 1 provenance format (`Typecheck: FAIL(3 errors) [cmd: … · exit: … · at: …]`) followed by the failing output lines, truncated at **20 lines or 2 000 characters per gate and 4 000 characters total**, with `… (+N more lines)` marking any cut. Include the Spec Existence Check's MISSING list when non-empty.
-
-A compiler, linter, or test runner is ground truth about behavior that no amount of reading can match, and hybrid static-analysis + LLM review is the strongest published precision lever — but the output is a **lead, not a finding**. The gate failure itself is already reported as a VERIFIED finding by Phase 1; use it to locate the underlying defect and report *that*, with your own evidence. Never restate gate output as a finding — ten agents each re-reporting one failing test is ten copies of something already on the report.
-
-**Per-agent diff ordering.** Before spawning, call `scripts/agent-order.py` ONCE with the union of changed files (`--agents 10`) and lay out each agent's `<diff>` in that agent's returned order — same content, different file order per agent, so the ten passes do not share one positional blind spot. Chunk composition is computed on the canonical git order first and the per-agent order applied within each chunk; hunks inside a file are never reordered. Full rules in `references/phase-2-agents.md` → **Per-agent diff ordering**.
-
-Include the per-file `changeTypes` from Step 0.8 in `<project_profile>` so agents apply Rule 7's change-type scrutiny weighting — strictest bar on newly **Added** files (no established-convention cover), downstream-breakage focus on **Deleted** files.
-
-**Dismissed-finding digest.** Before spawning agents, read `stateFile` (`.claude/review-all/state.json`; absent → empty). Collect entries with `status: wontfix`, `status: snoozed` with a future `snoozed_until`, or `status: rejected` whose stored `verifier_version` equals the current `verifier.md` frontmatter `version`; cap at the 30 most-recently-seen. Render a human dismissal as `[WONTFIX | SNOOZED until <date>] <root_cause_key> @ <file_line> (<severity>)` and a machine rejection as `[REJECTED score <N>] <root_cause_key> @ <file_line> (<severity>)` — the two are read differently by the agents, so the label must distinguish them (`agents/_shared.md` → Previously-dismissed findings: a `REJECTED` entry never suppresses a 🔴 CRITICAL). Include the list in every agent prompt as `<previously_dismissed>` (omit the tag entirely when the list is empty). This feeds the team's own review-history back to the agents so they skip re-deriving findings the team already dismissed at a still-unchanged location — saving generation and verifier spend — while the Phase 2.5 Step 2.5.0 central drop stays the guarantee. Agents match on diff-membership, not a recomputed hash (see `agents/_shared.md` → Previously-dismissed findings): a dismissed location that this diff changed is raised normally, since the dismissal may no longer hold.
-
-**Language rule packs — `<language_rules>`.** A per-language checklist of the defects and the *false positives* that language actually invites, injected only for the languages this agent's slice contains. `select-agents.py` returns `rule_packs` already grouped: `{"python.md": [paths], "java.md": [paths]}`. Read each pack named there ONCE from `rules/<pack>` and concatenate the ones whose paths intersect this agent's slice into a single `<language_rules>` block — one copy per language present, never one per file. A Java-only diff never pays for the TypeScript pack, and a pack is read once per run, not once per agent (same rule as the personas above).
-
-Config key `languageRules` (default `true`) disables the block entirely; `rules/default.md` covers file types no pack matches.
-
-Each agent returns findings with `root_cause_key` (used for cross-agent dedup).
+- `<review_instructions>` is the repo's `REVIEW.md`, verbatim, and leads because it is the highest-priority input; its limits are stated in `agents/_shared.md`.
+- `<language_rules>` are the packs of `rules/` for the languages in this agent's slice (`languageRules: false` disables them).
+- **Dismissed-finding digest** — `<previously_dismissed>`: up to 30 entries of `stateFile` with `status: wontfix`, `status: snoozed` and a future `snoozed_until`, or `status: rejected` by the current verifier version (labelled `REJECTED score <N>`; such an entry never suppresses a 🔴 CRITICAL). It spares re-deriving what was already dismissed; the Phase 2.5 Step 2.5.0 central drop stays the guarantee. Agents match on diff-membership: a dismissed location that this diff changed is raised normally.
+- `<diff>` holds the agent's own files, each axis in a different file order so the passes do not share one positional blind spot; hunks inside a file are never reordered.
 
 ---
 
-## Phase 2.5: Dedupe → Verify
+## Phase 2.5: Dedupe → Verify → Close
 
-Detailed dedup rules, batch verification, threshold table, history persistence live in **`references/phase-2.5-verification.md`** (sibling of this file). Read it before running this phase.
+Rules behind each step (dedup, suppression, votes, thresholds, lifecycle) live in **`references/phase-2.5-verification.md`** (sibling of this file). The scripts apply them; do not redo them by hand.
 
-Two-step flow:
-1. **Dedupe** by `root_cause_key` (cheap; before verify) — apply global caps for SUGGESTED/QUESTION.
-2. **Batch verify** — one verifier agent per source agent, in parallel.
+1. **Collect** — merges the slots, applies the finding history, dedupes by `root_cause_key`, caps SUGGESTED/QUESTION, and writes one verifier batch per source agent:
+
+   ```bash
+   python3 scripts/finalize.py collect --run-dir <runDir>
+   ```
+
+2. **Verify** — spawn one verifier per entry of `batches` whose `status` is `spawn`, in parallel, with the two-line prompt of Phase 2 and the batch's own `prompt`, `model` and `effort`. No batch → go on.
+3. **Close** — applies the verdicts, updates `state.json` and `history.jsonl`, and writes `result.json` (what Phase 3 renders) and `export.json`:
+
+   ```bash
+   python3 scripts/finalize.py close --run-dir <runDir>
+   ```
+
+   Exit 4 → `verifierVotes` asks for more votes (Step 2.5b-vote): spawn the `batches` it printed, then call `close` again.
 
 **Spawn contract — state the model here, at the spawn site.** Every verifier spawns
 `subagent_type: general-purpose` with an explicit `model` read from the `verifierModel` config key
-(`.claude/review-all.json`; **default `haiku`** when the file or the key is absent — see
-`references/config-keys.md`) and an explicit `effort` read from `verifierEffort` (**default `high`**).
-The same tier and effort bind the Step 2.5b-vote passes. Verifiers are spawned after the axes
-return — a new turn — so without an explicit `effort` they ran at the session's `medium`
-(observed in two real reviews' transcripts); their job is checks, which is what lower effort skips. Verification is a
+(**default `haiku`**) and an explicit `effort` read from `verifierEffort` (**default `high`**) — both
+already in the batch entry. The same tier and effort bind the Step 2.5b-vote passes. Verification is a
 constrained re-read against a JSON schema, not open-ended reasoning: haiku is the right tool, and
-promoting it is a deliberate config change (`verifierModel: "sonnet"`), never a default.
+promoting it is a deliberate config change (`verifierModel: "sonnet"`), never a default. (Measured over
+78 subagents of one project: 19 verifiers spawned, 12 at `sonnet`, 7 at `opus`, none at `haiku`, with no
+config that asked for it.)
 
-> Do not treat "the tier is stated in the reference" as sufficient. It was — in four reference
-> files — and verifiers still ran one to two tiers above it. Measured over 78 subagents of one
-> project: **19 verifiers spawned, 12 at `sonnet` and 7 at `opus`, none at `haiku`, 45.9 M
-> cache-read tokens**, with no `review-all.json` anywhere that would have overridden the default.
-> Phase 2's models were honoured over the same runs because Phase 2 names its contract at its own
-> spawn site. A rule that lives only where the orchestrator is not reading is not in force.
+Threshold: score ≥ 75 → main report; 50–74 → appendix; < 50 → drop. A fourth verdict, `unverified`, is **orthogonal to those bands**: it is set by claim class vs. evidence class (a runtime/data/rendering claim held on static evidence only — see `agents/_shared.md` → *Claim classes*), so a high-scoring finding still lands there. These are never dropped and never rendered 🔴/🟠; they go to the report's 🔬 **Unverified — needs observation** section with the specific check that would settle them.
 
-Threshold (full table in the reference): score ≥ 75 → main report; 50–74 → appendix; < 50 → drop. VERIFIED gate findings auto-keep at 90 — but only when the Phase 1 gate row carries provenance for a command run this session.
-
-A fourth verdict, `unverified`, is **orthogonal to those bands**: it is set by claim class vs. evidence class (a runtime/data/rendering claim held on static evidence only — see `agents/_shared.md` → *Claim classes*), so a high-scoring finding still lands there. These are never dropped and never rendered 🔴/🟠; they go to the report's 🔬 **Unverified — needs observation** section with the specific check that would settle them.
-
-When `verifierVotes > 1` (config, default `1`), 🔴/🟠 survivors get majority-vote re-verification before the threshold is final — see the reference's **Step 2.5b-vote**. 🟡/🔵/⚪ stay single-pass.
+When `verifierVotes > 1` (config, default `1`), 🔴/🟠 survivors get majority-vote re-verification before the threshold is final. 🟡/🔵/⚪ stay single-pass.
 
 ---
 
@@ -509,16 +447,12 @@ When `verifierVotes > 1` (config, default `1`), 🔴/🟠 survivors get majority
 
 **Goal**: prevent silent agent loss before the report is assembled. Premature completion is the #1 long-running-harness failure mode.
 
-Before entering Phase 3, the orchestrator MUST verify:
+`put` rejects a return with a missing or invalid field (for a verdict: `keep`/`appendix`/`drop`/`unverified`, its `claim_class`, and `needs_observation` when unverified) while the agent can still correct it. `collect` and `close` exit 3 with a `missing` list while a planned agent or verifier has not returned; a slot resumed from checkpoint counts as returned. On exit 3:
 
-1. **Every spawned agent returned.** Compare the actual return set against the planned spawn list from Phase 2 (after applying `extraAgents`/`skipAgents`). If any agent is missing or its result is empty due to timeout/error → re-spawn that one agent once, with the same `model` and `effort` as its first spawn (a re-spawn always lands in a later turn, so an omitted `effort` silently drops to the session level). An axis **resumed from checkpoint** counts as returned — its findings are in hand — and is never re-spawned by this gate; conversely an axis that fails here is never checkpointed, so the next run re-runs it.
-2. **Every verifier returned valid JSON.** Each verifier output must parse and contain, per finding: `finding_id`, `root_cause_key`, `score` (0–100), `verdict` (`keep`/`appendix`/`drop`/`unverified`), `claim_class` (`static`/`runtime`/`data`/`rendering`), `reason`, `reread_evidence` — plus a non-null `needs_observation` whenever the verdict is `unverified`. Malformed output → re-spawn the verifier once (same `verifierModel` and `verifierEffort`) with explicit "your previous output failed schema validation: <reason>" preamble. Note: retry re-verifies the **entire batch** (same input set) — this is the documented token cost of a malformed verifier response; do not attempt partial salvage.
-3. **Every gate has a terminal state.** Typecheck/Lint/Tests/Spec Existence/Dependencies must each be one of `PASS|FAIL|SKIP|TIMEOUT|N/A`. No `running`, no missing entries.
+1. Re-spawn each missing slot ONCE, with the same prompt, `model` and `effort` as its first spawn (a re-spawn always lands in a later turn, so an omitted `effort` silently drops to the session level). A missing `gates` slot is yours to submit.
+2. Call the command again. Still missing → add `--partial`: the report opens with `⚠️ PARTIAL REVIEW — the following agents did not complete: <list>`, from `incomplete` in `result.json`. Never drop one silently — the user must see what coverage they did not get.
 
-If after one retry an agent or verifier still has not returned cleanly:
-- Do NOT drop it silently.
-- Surface it in the Phase 3 report under a top-banner labelled `⚠️ PARTIAL REVIEW — the following agents did not complete: <list>`.
-- User must see what coverage they did not get.
+**Every gate has a terminal state.** Typecheck/Lint/Tests/Spec Existence/Dependencies must each be one of `PASS|FAIL|SKIP|TIMEOUT|N/A`. No `running`, no missing entries. No script checks this one.
 
 Per-agent timeout default: `600s`. Per-verifier timeout default: `300s`. Configurable via `.claude/review-all.json` keys `agentTimeoutSeconds`, `verifierTimeoutSeconds`.
 
@@ -528,9 +462,11 @@ Per-agent timeout default: `600s`. Per-verifier timeout default: `300s`. Configu
 
 Detailed report template, intent summary rules, numbering, section rules live in **`references/phase-3-report.md`** (sibling of this file). Read it when assembling the report.
 
+Render `<runDir>/result.json`, written by `close`: numbers, sections, severities, counts and the tally are final — never renumber, re-sort or re-score. Gate rows come from Phase 1.
+
 Required sections (in order): **Verdict line** (must-fix count, or ✅ none), Intent, Summary, Automated Gate Results, Critical, Important, Debt, Suggested, Questions, Dependency Changes (if any), Potential Issues (Appendix), **Scope footer** (files reviewed / skipped), **machine-readable tally**. Critical & Important findings get full anatomy (failure-mode title + `[severity · confidence]` tag, one-sentence Impact, suggested Fix, ≤8-line Evidence); Debt/Suggested/Questions get one line each. Risk Level: High if any 🔴, Medium if 🟠/🟡, Low otherwise.
 
-**The report's last emitted line is the machine-readable tally** — `<!-- review-all-severity: {"critical":C,"important":I,"debt":D,"suggested":S,"question":Q} -->` — and it is emitted on EVERY run, including one where every count is zero. CI and the eval harness parse it; a run that omits it is unreadable to them even though a human sees the same numbers in the Verdict line. Emit it as the comment, not as prose: a sentence carrying the counts does not satisfy this, and neither does the Phase 3 heartbeat below.
+**The report's last emitted line is the machine-readable tally** — `<!-- review-all-severity: {"critical":C,"important":I,"debt":D,"suggested":S,"question":Q} -->` — and it is emitted on EVERY run, including one where every count is zero. CI and the eval harness parse it; a run that omits it is unreadable to them even though a human sees the same numbers in the Verdict line. Copy it from `tally` in `result.json`. Emit it as the comment, not as prose: a sentence carrying the counts does not satisfy this, and neither does the Phase 3 heartbeat below.
 
 **Nothing follows it in the report text.** No sign-off, no commentary on the run, no note about what you skipped or how the review went. The next thing that happens is the Phase 4 menu *tool call* (see below) — in a non-interactive run where no menu is presented, the tally comment is simply the final line of the output.
 
@@ -560,9 +496,9 @@ Long-running orchestration is silent by default — that triggers user-interrupt
 
 The lines below are the **canonical templates**. If you have all the data they need, emit them verbatim. If a value is unknown (e.g. elapsed not yet measurable, runtime probe skipped), substitute a one-word free-form line that still tells user where you are (`Phase 0: profile built — 9 files, 2 commits.`). Both forms are acceptable; what is NOT acceptable is silence between phase boundaries or chatty per-agent narration.
 
-- After Phase 0 ends: `Phase 0: profile built, <N> files in target, rules cache <HIT|MISS(reason)> (elapsed <S>s)`
+- After Phase 0 ends: `Phase 0: profile built, <N> files in target (<X> excluded: <reason>×<n>), rules cache <HIT|MISS(reason)> (elapsed <S>s)`
 - After Phase 1 ends: `Phase 1: typecheck=<R>, lint=<R>, tests=<R>, runtime=<R> (elapsed <S>s)`
-- When Phase 2 starts and ≥1 axis was resumed: `Phase 2: <R> axes resumed from checkpoint (<list>), <N> spawned` — emit once, omit the line entirely when nothing resumed.
+- When Phase 2 starts and ≥1 slot was resumed: `Phase 2: <R> axes resumed from checkpoint (<list>), <N> spawned` — emit once, omit the line entirely when nothing resumed.
 - During Phase 2, when each agent returns: `Phase 2: <K>/<N> agents returned (elapsed <S>s)` — one line per return is OK; do not also narrate each agent's finding count.
 - After Phase 2.75 completion gate: `Phase 2.75: <K> agents verified, <M> findings kept, <X> appendix, <U> unverified, <Y> dropped (elapsed <S>s)`
 - After Phase 3 ends: `Phase 3: report assembled — <C> critical, <I> important, <D> debt, <S> suggested, <Q> questions` — a progress signal only. It does **not** discharge the machine-readable tally the report itself must end with (Phase 3 above); emitting the counts here and omitting the comment there leaves the report unparseable.

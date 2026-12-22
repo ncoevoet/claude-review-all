@@ -1,8 +1,9 @@
 """common.py — helpers shared by the review-all run scripts.
 
-Imported, never executed: workspaces.py, rules-cache.py, plan.py, finalize.py.
+Imported, never executed: workspaces.py, rules-cache.py, checkpoint.py, plan.py, finalize.py.
 """
 
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -12,6 +13,8 @@ import tempfile
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 SKILL_ROOT = os.path.dirname(SCRIPTS_DIR)
+# What the skill writes next to the reviewed code. Older versions wrote it below the invocation directory.
+OWN_PARTS = (".claude/review-all.json", ".claude/review-all/", ".claude/cache/", ".claude/reports/")
 
 
 def sha256_bytes(data):
@@ -57,3 +60,103 @@ def git(args, cwd, check=True):
             raise RuntimeError(f"git {' '.join(args[:3])}: {message}")
         return None
     return proc.stdout
+
+
+def fs_path(raw):
+    """Path bytes from git as a str that round-trips to the same file name."""
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_json(path, default=None):
+    """Parsed JSON file; `default` when it does not exist. A corrupt file raises ValueError."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return default
+
+
+def state_root(repo_root):
+    """Checkout holding the finding history: the main one when `repo_root` is a linked worktree."""
+    raw = git(["rev-parse", "--git-common-dir"], repo_root, check=False)
+    if raw is None:
+        return repo_root
+    common = os.path.realpath(os.path.join(repo_root, fs_path(raw.rstrip(b"\n"))))
+    return os.path.dirname(common) if os.path.basename(common) == ".git" else repo_root
+
+
+def file_digest(root, path):
+    """sha256 of a working-tree file (of the target path for a symlink); None when there is no such file."""
+    full = os.path.join(root, path)
+    if os.path.islink(full):
+        return sha256_bytes(os.fsencode(os.readlink(full)))
+    try:
+        return sha256_file(full) if os.path.isfile(full) else None
+    except OSError:
+        return None
+
+
+def snapshot(root, ignored=lambda path: False):
+    """The working tree as it is now: HEAD plus a digest of every file that differs from it."""
+    head = git(["rev-parse", "--verify", "-q", "HEAD"], root, check=False)
+    raw = git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], root)
+    paths = [fs_path(entry[3:]) for entry in raw.split(b"\0") if entry]
+    return {"head": head.decode().strip() if head else None,
+            "dirty": {path: file_digest(root, path) for path in paths
+                      if not path.endswith("/") and not ignored(path)}}
+
+
+def edited_since(root, before, ignored=lambda path: False):
+    """Paths whose working-tree content differs from what `before` (a snapshot) recorded."""
+    after = snapshot(root, ignored)
+    candidates = set(before["dirty"]) | set(after["dirty"])
+    if before["head"] != after["head"] and before["head"] and after["head"]:
+        moved = git(["diff", "--name-only", "--no-renames", "-z", before["head"], after["head"]], root)
+        candidates |= {fs_path(raw) for raw in moved.split(b"\0") if raw}
+    edited = []
+    for path in sorted(candidates):
+        if ignored(path):
+            continue
+        if path in before["dirty"]:
+            old = before["dirty"][path]
+        elif before["head"] == after["head"]:
+            edited.append(path)
+            continue
+        else:
+            blob = git(["show", f"{before['head']}:{path}"], root, check=False)
+            old = sha256_bytes(blob) if blob is not None else None
+        if file_digest(root, path) != old:
+            edited.append(path)
+    return edited
+
+
+def read_content(root, tree, path):
+    """Bytes of `path` in the reviewed tree; None when it does not exist there."""
+    kind = tree["kind"]
+    if kind == "worktree":
+        full = os.path.join(root, path)
+        if os.path.islink(full) or not os.path.isfile(full):
+            return None
+        with open(full, "rb") as fh:
+            return fh.read()
+    if kind == "none":
+        return None
+    prefix = "" if kind == "index" else tree["sha"]
+    return git(["show", f"{prefix}:{path}"], root, check=False)
+
+
+def is_own(path, own):
+    """True for the skill's own output, in the repository root or below any directory."""
+    return (path in own["files"] or path.startswith(tuple(own["dirs"]))
+            or any("/" + part in "/" + path for part in OWN_PARTS))
+
+
+def unreviewed(own):
+    """Predicate for the files no review looks at: the skill's own output and secret paths."""
+    selection = load_sibling("select-files.py")
+    rules = selection.compile_rule_list(selection.load_classes(selection.DEFAULT_CLASSES_PATH)["secret"])
+    return lambda path: is_own(path, own) or selection.first_match(rules, path) is not None

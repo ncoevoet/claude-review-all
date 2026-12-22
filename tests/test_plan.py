@@ -1,0 +1,412 @@
+"""Unit tests for skills/review-all/scripts/plan.py: one call from a target to ready agent prompts."""
+import json
+import os
+import subprocess
+import time
+import unittest
+
+from run_case import ENV, SOURCE, RunCase, finding
+
+
+def edited(line=10, source=SOURCE):
+    return source.replace(f"line {line}\n", f"line {line} changed\n")
+
+
+class TestTarget(RunCase):
+    def paths(self, report):
+        return [row.split("\t")[:2] for row in self.plan_file(report, "files.txt").splitlines()]
+
+    def test_worktree_against_head_with_every_change_type(self):
+        self.commit({"src/a.py": SOURCE, "src/old.py": SOURCE + "tail\n", "gone.py": "x\n", "logo.py": b"\0\1"})
+        self.write("src/a.py", edited())
+        self.git("mv", "src/old.py", "src/né w.py")
+        self.git("rm", "-q", "gone.py")
+        self.write("logo.py", b"\0\2")
+        report = self.plan("--", "HEAD")
+        self.assertEqual(sorted(self.paths(report)),
+                         [["D", "gone.py"], ["M", "logo.py"], ["M", "src/a.py"], ["R", "src/né w.py"]])
+        self.assertEqual(report["changeTypes"], {"D": 1, "M": 2, "R": 1})
+        self.assertEqual(report["excluded"], {"binary": ["logo.py"]})
+        self.assertEqual(report["tree"], "worktree")
+        self.assertEqual(report["counts"]["reviewable"], 3)
+
+    def test_a_type_change_is_one_file(self):
+        self.commit({"src/a.py": SOURCE})
+        os.symlink("src/a.py", os.path.join(self.repo, "link.py"))
+        self.git("add", "link.py")
+        self.git("commit", "-q", "-m", "link")
+        os.unlink(os.path.join(self.repo, "link.py"))
+        self.write("link.py", "text\n")
+        self.assertEqual(self.paths(self.plan("--", "HEAD")), [["T", "link.py"]])
+
+    def test_mode_only_change_and_empty_file(self):
+        self.commit({"run me.sh": "x\n"})
+        os.chmod(os.path.join(self.repo, "run me.sh"), 0o755)
+        self.write("empty.py", "")
+        self.git("add", "empty.py")
+        self.assertEqual(sorted(self.paths(self.plan("--", "HEAD"))), [["A", "empty.py"], ["M", "run me.sh"]])
+
+    def test_a_diff_that_changes_a_diff_file(self):
+        """Lines that look like headers inside a hunk are content."""
+        self.commit({"p.py": "a\n"})
+        self.write("p.py", "a\n--- a/evil.py\n+++ b/evil.py\ndiff --git a/evil.py b/evil.py\n")
+        report = self.plan("--", "HEAD")
+        self.assertEqual(self.paths(report), [["M", "p.py"]])
+
+    def test_untracked_files_are_reviewed_on_request(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("new one.py", "x = 1\n")
+        self.write(".claude/review-all.json", "{}")
+        self.assertIsNone(self.plan("--", "HEAD")["runDir"])
+        report = self.plan("--untracked", "--", "HEAD")
+        self.assertEqual(self.paths(report), [["A", "new one.py"]])
+        self.assertIn("+x = 1", self.plan_file(report, "slices/01-standards.diff"))
+        self.assertEqual(self.git("status", "--porcelain", "--", "new one.py"), '?? "new one.py"')
+
+    def test_index_target_reads_the_index(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", edited())
+        self.git("add", "src/a.py")
+        self.write("src/a.py", edited(20))
+        report = self.plan("--", "--cached")
+        self.assertEqual(report["tree"], "index")
+        self.assertIn("line 10 changed", self.plan_file(report, "slices/01-standards.diff"))
+        self.assertNotIn("line 20 changed", self.plan_file(report, "slices/01-standards.diff"))
+        self.assertIn("git show :<path>", self.plan_file(report, "spawn/01-standards.md"))
+
+    def test_ranges_resolve_both_sides(self):
+        base = self.commit({"src/a.py": SOURCE})
+        self.git("checkout", "-q", "-b", "topic")
+        tip = self.commit({"src/a.py": edited()})
+        self.git("checkout", "-q", "main")
+        other = self.commit({"src/b.py": "x\n"})
+        for args, expected in ((("main...topic",), (base, tip)), (("main..topic",), (other, tip)),
+                               (("main", "topic"), (other, tip)), (("--merge-base", "main", "topic"), (base, tip)),
+                               (("topic^!",), (base, tip)), (("main...topic", "--", "src/a.py"), (base, tip))):
+            with self.subTest(args):
+                report = self.plan("--", *args)
+                self.assertEqual((report["base"], report["head"], report["tree"]), (*expected, "commit"))
+        self.assertIn(f"git show {tip}:<path>", self.plan_file(report, "spawn/01-standards.md"))
+
+    def test_diff_file_with_and_without_its_commit(self):
+        self.commit({"src/a.py": SOURCE})
+        tip = self.commit({"src/a.py": edited()})
+        diff = self.git("diff", "HEAD~1") + "\n"
+        without = self.plan("--diff-file", "-", stdin=diff)
+        self.assertEqual((without["tree"], without["base"]), ("none", None))
+        self.assertIn("only proof", self.plan_file(without, "spawn/01-standards.md"))
+        with_tree = self.plan("--diff-file", "-", "--tree", tip, stdin=diff)
+        self.assertEqual((with_tree["tree"], with_tree["head"]), ("commit", tip))
+        self.assertEqual(self.plan_raw("--diff-file", "-", "--tree", "0" * 40, stdin=diff).returncode, 2)
+
+    def test_first_commit_of_a_repository(self):
+        self.write("src/a.py", "x\n")
+        self.git("add", "src/a.py")
+        report = self.plan("--", "--cached")
+        self.assertEqual((self.paths(report), report["head"]), ([["A", "src/a.py"]], None))
+
+    def test_a_subdirectory_reviews_the_whole_diff_with_root_paths(self):
+        self.commit({"app/a.py": "x\n", "lib/b.py": "x\n"})
+        self.write("app/a.py", "y\n")
+        self.write("lib/b.py", "y\n")
+        self.git("config", "diff.relative", "true")
+        report = self.plan("--", "HEAD", cwd=os.path.join(self.repo, "app"))
+        self.assertEqual(self.paths(report), [["M", "app/a.py"], ["M", "lib/b.py"]])
+        report = self.plan("--", "HEAD", "--", "a.py", cwd=os.path.join(self.repo, "app"))
+        self.assertEqual(self.paths(report), [["M", "app/a.py"]])
+
+    def test_user_diff_settings_do_not_leak_in(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", edited())
+        for key, value in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("color.ui", "always"),
+                           ("diff.external", "false")):
+            self.git("config", key, value)
+        self.assertEqual(self.paths(self.plan("--", "HEAD")), [["M", "src/a.py"]])
+
+    def test_empty_target_is_stated_and_leaves_nothing(self):
+        self.commit({"src/a.py": SOURCE})
+        report = self.plan("--", "HEAD")
+        self.assertIsNone(report["runDir"])
+        self.assertIn("nothing to review", " ".join(report["warnings"]))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, ".claude")))
+
+    def test_unresolved_conflict_is_reported(self):
+        self.commit({"src/a.py": "x\n"})
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit({"src/a.py": "topic\n"})
+        self.git("checkout", "-q", "main")
+        self.commit({"src/a.py": "main\n"})
+        subprocess.run(["git", "merge", "topic"], cwd=self.repo, env=ENV, capture_output=True)
+        self.assertIn("src/a.py", " ".join(self.plan("--", "--cached")["warnings"]))
+        self.assertEqual(self.paths(self.plan("--")), [["M", "src/a.py"]])
+
+    def test_bad_input_exits_2(self):
+        self.commit({"src/a.py": SOURCE})
+        for args in ((), ("--", "no-such-ref"), ("--", "--stat", "HEAD"), ("--tree", "HEAD", "--", "HEAD"),
+                     ("--diff-file", "/no/such/file"), ("--follow-up", self.tmp),
+                     ("--repo", self.tmp, "--", "HEAD"), ("--codegraph", "[]", "--", "HEAD")):
+            with self.subTest(args):
+                proc = self.plan_raw(*args)
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertTrue(proc.stderr.startswith("plan: "), proc.stderr)
+
+
+class TestSelection(RunCase):
+    def test_secret_content_never_reaches_the_run_directory(self):
+        self.commit({"src/a.py": SOURCE, "conf/.env": "KEY=OLDSECRET\n"})
+        self.write("src/a.py", edited())
+        self.write("conf/.env", "KEY=TOPSECRET\n")
+        self.write("id_rsa", "NEWSECRET\n")
+        report = self.plan("--untracked", "--", "HEAD")
+        self.assertEqual(report["excluded"], {"secret": ["conf/.env", "id_rsa"]})
+        for directory, _, names in os.walk(report["runDir"]):
+            for name in names:
+                with open(os.path.join(directory, name), encoding="utf-8") as fh:
+                    self.assertNotIn("SECRET", fh.read(), name)
+
+    def test_paths_restricts_and_exclude_drops(self):
+        self.commit({"a/x.py": "x\n", "b/y.py": "x\n", "a/gen/z.py": "x\n"})
+        for path in ("a/x.py", "b/y.py", "a/gen/z.py"):
+            self.write(path, "y\n")
+        report = self.plan("--paths", "a/", "--exclude", "./a/gen/", "--", "HEAD")
+        self.assertEqual(report["counts"]["reviewable"], 1)
+        self.assertEqual(report["counts"]["outOfScope"], 1)
+        self.assertEqual(report["excluded"], {"user_rule": ["a/gen/z.py"]})
+
+    def test_oversized_file_and_no_limit(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", "x\n" * 500)
+        self.config(maxFileDiffBytes=100)
+        self.assertEqual(self.plan("--", "HEAD")["excluded"], {"too_large": ["src/a.py"]})
+        self.config(maxFileDiffBytes=0)
+        self.assertEqual(self.plan("--", "HEAD")["counts"]["reviewable"], 1)
+
+    def test_selection_and_axes_equal_the_standalone_scripts(self):
+        self.commit({"src/auth/login.ts": "x\n", "src/view.html": "x\n", "db/q.sql": "x\n", "a.test.ts": "x\n"})
+        for path in ("src/auth/login.ts", "src/view.html", "db/q.sql", "a.test.ts"):
+            self.write(path, "for (const x of y) { fetch(x) }\n")
+        report = self.plan("--", "HEAD")
+        numstat = subprocess.run(["git", "diff", "--numstat", "-z", "HEAD"], cwd=self.repo, env=ENV,
+                                 capture_output=True, text=True).stdout
+        plan = self.plan_file(report)
+        planned = {slot["axis"] for slot in plan["slots"]}
+        from common import load_sibling
+        selection, spawning = load_sibling("select-files.py"), load_sibling("select-agents.py")
+        rules = selection.load_classes(selection.DEFAULT_CLASSES_PATH)
+        records = []
+        for row in filter(None, numstat.split("\0")):
+            plus, minus, path = row.split("\t")
+            diff = subprocess.run(["git", "diff", "HEAD", "--", path], cwd=self.repo, env=ENV,
+                                  capture_output=True, text=True).stdout
+            records.append({"path": path, "status": "M", "insertions": int(plus), "deletions": int(minus),
+                            "bytes": len(diff.encode()), "diff": diff})
+        chosen = selection.select(records, selection.compile_rule_list(rules["secret"]), [], [],
+                                  selection.compile_rule_list(rules["exclude"]), 160000,
+                                  selection.compile_class_rules(rules["classes"]),
+                                  selection.compile_content_signals(rules.get("content_signals", {})))
+        agents = spawning.build_agents(chosen["reviewable"], [], [])
+        self.assertEqual(planned, {axis for axis, a in agents.items() if a["spawn"]})
+        for slot in plan["slots"]:
+            self.assertEqual(sorted(slot["files"]), sorted(agents[slot["axis"]]["files"]), slot["slot"])
+
+
+class TestSlots(RunCase):
+    def many(self, count):
+        names = [f"src/f{n:03}.py" for n in range(count)]
+        self.commit({name: "x\n" for name in names})
+        for name in names:
+            self.write(name, "y\n")
+        return names
+
+    def test_chunks_follow_git_order_and_cover_every_file_once(self):
+        names = self.many(45)
+        self.config(chunkMaxFiles=20)
+        slots = [s for s in self.plan_file(self.plan("--", "HEAD"))["slots"] if s["axis"] == "01-standards"]
+        self.assertEqual([s["slot"] for s in slots], ["01-standards.c1", "01-standards.c2", "01-standards.c3"])
+        self.assertEqual([sorted(s["files"]) for s in slots], [names[:20], names[20:40], names[40:]])
+        self.assertEqual(slots[0]["chunk"], "1 of 3")
+
+    def test_chunks_by_size_and_disabled_limits(self):
+        self.many(4)
+        self.config(chunkMaxBytes=1)
+        report = self.plan("--", "HEAD")
+        self.assertEqual(sum(s["slot"].startswith("01-") for s in report["slots"]), 4)
+        self.config(chunkMaxBytes=0, chunkMaxFiles=0)
+        report = self.plan("--", "HEAD")
+        self.assertEqual(sum(s["slot"].startswith("01-") for s in report["slots"]), 1)
+
+    def test_axis_order_applies_inside_a_slice_of_three_or_more(self):
+        self.many(12)
+        slots = {s["axis"]: s["files"] for s in self.plan_file(self.plan("--", "HEAD"))["slots"]}
+        self.assertNotEqual(slots["01-standards"], slots["02-bugs-security"])
+        self.assertEqual(sorted(slots["01-standards"]), sorted(slots["02-bugs-security"]))
+
+    def test_skip_and_extra_agents_and_effort(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", edited())
+        self.config(skipAgents=["03-dry-smells"], extraAgents=["42-nothing"],
+                    agentEffort={"01-standards": "low", "02-bugs-security": "turbo"}, verifierModel="gpt")
+        report = self.plan("--", "HEAD")
+        slots = {s["slot"]: s for s in report["slots"]}
+        self.assertNotIn("03-dry-smells", slots)
+        self.assertEqual(slots["01-standards"]["effort"], "low")
+        self.assertEqual(slots["02-bugs-security"]["effort"], "xhigh")
+        self.assertEqual(slots["02-bugs-security"]["model"], "opus")
+        self.assertIn({"axis": "42-nothing", "reason": "no persona file"}, report["skippedAxes"])
+        warnings = " ".join(report["warnings"])
+        for word in ("42-nothing", "turbo", "gpt"):
+            self.assertIn(word, warnings)
+
+    def test_prompt_lists_existing_files_and_filled_placeholders(self):
+        self.commit({"src/api/a.py": SOURCE})
+        self.write("src/api/a.py", edited())
+        self.write("REVIEW.md", "Only tenant scoping.\n")
+        self.config(quotaDebt=0, quotaSuggested=7)
+        report = self.plan("--codegraph", '{"callers": "mcp__x__callers"}', "--", "HEAD")
+        prompt = self.plan_file(report, "spawn/02-bugs-security.md")
+        listed = [line.split(". ", 1)[1].split(" — ")[0] for line in prompt.splitlines() if line[:1].isdigit()]
+        self.assertEqual(listed[0], os.path.join(self.repo, "REVIEW.md"))
+        self.assertTrue(listed[-1].endswith("slices/02-bugs-security.diff"))
+        self.assertEqual([p for p in listed if not os.path.exists(p)], [os.path.join(report["runDir"], "brief.md")])
+        self.assertIn("finalize.py put", prompt)
+        shared = self.plan_file(report, "prompts/_shared.md")
+        self.assertIn("🟡 DEBT: no limit", shared)
+        self.assertIn("🔵 SUGGESTED: max 7 per agent", shared)
+        self.assertIn("mcp__x__callers", self.plan_file(report, "prompts/09-api-contract.md"))
+        for name in os.listdir(os.path.join(report["runDir"], "prompts")):
+            self.assertNotIn("${", self.plan_file(report, f"prompts/{name}"), name)
+
+    def test_config_is_the_nearest_one_and_must_be_valid(self):
+        self.commit({"app/a.py": "x\n"})
+        self.write("app/a.py", "y\n")
+        self.config(skipAgents=["01-standards"])
+        self.write("app/.claude/review-all.json", '{"skipAgents": ["02-bugs-security"]}')
+        slots = [s["slot"] for s in self.plan("--", "HEAD", cwd=os.path.join(self.repo, "app"))["slots"]]
+        self.assertIn("01-standards", slots)
+        self.assertNotIn("02-bugs-security", slots)
+        for text in ("{not json", '{"chunkMaxFiles": "40"}', '{"skipAgents": "x"}', '{"quotaDebt": -1}', "[]"):
+            with self.subTest(text):
+                self.write(".claude/review-all.json", text)
+                self.assertEqual(self.plan_raw("--", "HEAD").returncode, 2)
+
+
+class TestResume(RunCase):
+    def setUp(self):
+        super().setUp()
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", edited())
+        self.first = self.plan("--", "HEAD")
+        self.put(self.first["runDir"], "02-bugs-security", [finding()])
+        self.put(self.first["runDir"], "01-standards", [])
+        self.put(self.first["runDir"], "gates", [])
+
+    def resumed(self, *args, cwd=None):
+        return {s["slot"] for s in self.plan(*(args or ("--", "HEAD")), cwd=cwd)["slots"] if s["status"] == "resumed"}
+
+    def test_the_same_review_resumes_what_was_returned_but_never_the_gates(self):
+        self.assertEqual(self.resumed(), {"01-standards", "02-bugs-security"})
+        self.assertFalse(os.path.exists(os.path.join(self.first["runDir"], "findings", "gates.json")))
+        missing = self.ok("collect", self.first["runDir"], code=3)["missing"]
+        self.assertIn({"slot": "gates", "reason": "no return"}, missing)
+
+    def test_one_byte_more_in_the_diff_resumes_nothing(self):
+        self.write("src/a.py", edited() + "x")
+        self.assertEqual(self.resumed(), set())
+
+    def test_review_md_edit_seen_from_a_subdirectory_resumes_nothing(self):
+        self.write("REVIEW.md", "Only security.\n")
+        self.assertEqual(self.resumed(cwd=os.path.join(self.repo, "src")), set())
+
+    def test_config_edit_and_new_commit_resume_nothing(self):
+        self.config(quotaDebt=1)
+        self.assertEqual(self.resumed(), set())
+        os.unlink(os.path.join(self.repo, ".claude/review-all.json"))
+        self.git("commit", "-q", "--allow-empty", "-m", "empty")
+        self.assertEqual(self.resumed(), set())
+
+    def test_a_damaged_return_is_not_resumed(self):
+        with open(os.path.join(self.first["runDir"], "findings", "02-bugs-security.json"), "w") as fh:
+            fh.write("{not json")
+        self.assertEqual(self.resumed(), {"01-standards"})
+
+    def test_old_runs_are_pruned_and_recent_ones_kept(self):
+        directory = os.path.dirname(self.first["runDir"])
+        old, recent = os.path.join(directory, "0" * 16), os.path.join(directory, "1" * 16)
+        legacy, foreign = os.path.join(directory, "01-standards.json"), os.path.join(directory, "notes.json")
+        for path in (os.path.join(old, "plan.json"), os.path.join(recent, "plan.json"), legacy, foreign):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write("{}")
+        week_ago = time.time() - 8 * 86400
+        for path in (os.path.join(old, "plan.json"), legacy, foreign, os.path.join(self.first["runDir"], "plan.json")):
+            os.utime(path, (week_ago, week_ago))
+        self.plan("--", "HEAD")
+        self.assertEqual([os.path.exists(p) for p in (old, legacy, recent, foreign, self.first["runDir"])],
+                         [False, False, True, True, True])
+
+    def test_output_is_ignored_by_git(self):
+        self.assertEqual(self.git("status", "--porcelain"), "M src/a.py")
+
+
+class TestHistoryAndFollowUp(RunCase):
+    def test_digest_lists_dismissed_findings_of_reviewed_files_first(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", edited())
+        entry = {"severity": "DEBT", "last_seen_at": "2026-01-01"}
+        entries = {f"style:other{n}.py:s": {**entry, "status": "wontfix", "file_line": f"other{n}.py:1",
+                                            "last_seen_at": "2026-02-01"} for n in range(40)}
+        entries |= {
+            "a:src/a.py:1": {**entry, "status": "wontfix", "file_line": "src/a.py:3"},
+            "a:src/a.py:2": {**entry, "status": "snoozed", "snoozed_until": "2999-01-01T00:00:00Z",
+                             "file_line": "src/a.py:4-9"},
+            "a:src/a.py:3": {**entry, "status": "snoozed", "snoozed_until": "2001-01-01", "file_line": "src/a.py:5"},
+            "a:src/a.py:4": {**entry, "status": "rejected", "verifier_version": -1, "file_line": "src/a.py:6"},
+            "a:src/a.py:5": {**entry, "status": "open", "file_line": None}}
+        self.write(".claude/review-all/state.json", json.dumps({"version": 1, "findings": entries}))
+        report = self.plan("--", "HEAD")
+        lines = self.plan_file(report, "dismissed.md").splitlines()
+        self.assertEqual(len(lines), 30)
+        self.assertEqual(sorted(lines[:2]), [
+            "[SNOOZED until 2999-01-01T00:00:00Z] a:src/a.py:2 @ src/a.py:4-9 (DEBT)",
+            "[WONTFIX] a:src/a.py:1 @ src/a.py:3 (DEBT)"])
+        self.assertIn("dismissed.md", self.plan_file(report, "spawn/01-standards.md"))
+
+    def test_linked_worktree_shares_the_history_of_the_main_checkout(self):
+        self.commit({"src/a.py": SOURCE})
+        linked = os.path.join(self.tmp, "linked")
+        self.git("worktree", "add", "-q", linked)
+        self.write("src/a.py", edited(), root=linked)
+        report = self.plan("--", "HEAD", cwd=linked)
+        self.assertEqual(report["stateRoot"], self.repo)
+        self.assertTrue(report["runDir"].startswith(linked + "/"))
+
+    def test_follow_up_sees_an_uncommitted_fix_on_a_clean_branch(self):
+        self.commit({"src/a.py": SOURCE, "src/b.py": SOURCE})
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit({"src/a.py": edited(), "src/b.py": edited()})
+        first, result = self.review("--", "main...HEAD", a02=[finding()])
+        self.assertEqual(result["highestNumber"], 1)
+        self.assertIsNone(self.plan("--follow-up", first["runDir"])["runDir"])
+        self.write("src/a.py", edited().replace("line 11\n", "fixed\n"))
+        self.write("src/new.py", "helper\n")
+        report = self.plan("--follow-up", first["runDir"])
+        plan = self.plan_file(report)
+        self.assertEqual(sorted(plan["contentHashes"]), ["src/a.py", "src/new.py"])
+        self.assertEqual((plan["tree"]["kind"], plan["firstNumber"]), ("worktree", 2))
+        self.assertIn("+fixed", self.plan_file(report, "slices/01-standards.diff"))
+
+    def test_follow_up_needs_a_finished_run_with_a_base(self):
+        self.commit({"src/a.py": SOURCE})
+        self.commit({"src/a.py": edited()})
+        report = self.plan("--", "HEAD~1..HEAD")
+        self.assertEqual(self.plan_raw("--follow-up", report["runDir"]).returncode, 2)
+        diff = self.git("diff", "HEAD~1") + "\n"
+        report = self.plan("--diff-file", "-", stdin=diff)
+        self.fill(report)
+        self.ok("collect", report["runDir"])
+        self.ok("close", report["runDir"])
+        self.assertEqual(self.plan_raw("--follow-up", report["runDir"]).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

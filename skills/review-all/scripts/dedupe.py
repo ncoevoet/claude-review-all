@@ -66,25 +66,10 @@ def parse_cli_cap(flag):
 def pick_primary(findings):
     return max(findings, key=lambda f: len(f.get("evidence", "")))
 
-def main():
-    suggested_cap = resolve_cap(
-        parse_cli_cap("--suggested-cap"), "REVIEW_ALL_SUGGESTED_CAP", DEFAULT_SUGGESTED_CAP)
-    question_cap = resolve_cap(
-        parse_cli_cap("--question-cap"), "REVIEW_ALL_QUESTION_CAP", DEFAULT_QUESTION_CAP)
-
-    try:
-        items = json.load(sys.stdin)
-        if not isinstance(items, list):
-            raise ValueError("input must be a JSON array")
-    except (json.JSONDecodeError, ValueError) as e:
-        print(f"dedupe: malformed input: {e}", file=sys.stderr)
-        sys.exit(2)
-
+def dedupe(items, suggested_cap, question_cap):
+    """Return (kept, dropped): one primary per root_cause_key, then the per-tier caps."""
     groups = defaultdict(list)
     for f in items:
-        if not isinstance(f, dict) or "root_cause_key" not in f or "id" not in f:
-            print("dedupe: every finding needs id + root_cause_key", file=sys.stderr)
-            sys.exit(2)
         groups[f["root_cause_key"]].append(f)
 
     kept = []
@@ -122,7 +107,28 @@ def main():
     for sev, fs in by_sev.items():
         if sev not in ("CRITICAL", "IMPORTANT", "DEBT", "SUGGESTED", "QUESTION"):
             kept_final.extend(fs)
+    return kept_final, dropped
 
+def main():
+    suggested_cap = resolve_cap(
+        parse_cli_cap("--suggested-cap"), "REVIEW_ALL_SUGGESTED_CAP", DEFAULT_SUGGESTED_CAP)
+    question_cap = resolve_cap(
+        parse_cli_cap("--question-cap"), "REVIEW_ALL_QUESTION_CAP", DEFAULT_QUESTION_CAP)
+
+    try:
+        items = json.load(sys.stdin)
+        if not isinstance(items, list):
+            raise ValueError("input must be a JSON array")
+    except (json.JSONDecodeError, ValueError) as e:
+        print(f"dedupe: malformed input: {e}", file=sys.stderr)
+        sys.exit(2)
+
+    for f in items:
+        if not isinstance(f, dict) or "root_cause_key" not in f or "id" not in f:
+            print("dedupe: every finding needs id + root_cause_key", file=sys.stderr)
+            sys.exit(2)
+
+    kept_final, dropped = dedupe(items, suggested_cap, question_cap)
     json.dump({"kept": kept_final, "dropped_global_cap": dropped}, sys.stdout, indent=2)
     print()
 

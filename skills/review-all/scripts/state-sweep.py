@@ -52,9 +52,11 @@ def parse_iso(s):
     if not s:
         return None
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
         return None
+    # Older entries hold a bare date; comparing it with an aware "now" would raise.
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 def write_atomic(path, obj):
     d = os.path.dirname(path) or "."
@@ -68,37 +70,19 @@ def write_atomic(path, obj):
         os.unlink(tmp)
         raise
 
-def main():
-    if len(sys.argv) != 4:
-        print(f"usage: {sys.argv[0]} STATE_FILE HEAD_SHA SEEN_KEYS_JSON", file=sys.stderr)
-        sys.exit(2)
-    state_path, head_sha, seen_path = sys.argv[1:]
+def sweep(findings, head_sha, seen_keys, changed_keys, in_scope=None):
+    """Apply the lifecycle transitions to `findings` in place and return how many of each.
 
-    if os.path.exists(state_path):
-        with open(state_path) as f:
-            state = json.load(f)
-    else:
-        state = {"version": 1, "migrations": [], "findings": {}}
-
-    state.setdefault("findings", {})
-    state.setdefault("migrations", [])
-
-    with open(seen_path) as f:
-        seen_keys = set(json.load(f))
-
-    changed_path = os.environ.get("STATE_SWEEP_CHANGED_KEYS")
-    changed_keys = set()
-    if changed_path and os.path.exists(changed_path):
-        with open(changed_path) as f:
-            changed_keys = set(json.load(f))
-
+    `in_scope(key, entry)` says whether this run could have seen the entry at all: outside it
+    an unseen entry only ages (30 days), it is neither missed nor fixed. None = every entry.
+    """
     now = datetime.now(tz=timezone.utc)
     transitions = {"snoozed_to_open": 0, "open_to_fixed": 0,
                    "open_to_stale": 0, "wontfix_to_open": 0,
                    "rejected_to_open": 0,
                    "reopened_on_resight": 0}
 
-    for key, entry in state["findings"].items():
+    for key, entry in findings.items():
         status = entry.get("status", "open")
         snoozed_until = parse_iso(entry.get("snoozed_until"))
         last_seen_at = parse_iso(entry.get("last_seen_at"))
@@ -127,13 +111,15 @@ def main():
             continue
 
         if status == "open" and not seen_this_run:
-            if code_changed:
+            reviewed = in_scope is None or in_scope(key, entry)
+            if reviewed and code_changed:
                 entry["status"] = "fixed"
                 entry["fix_commit_sha"] = head_sha
                 transitions["open_to_fixed"] += 1
             else:
-                entry["miss_count"] = int(entry.get("miss_count", 0)) + 1
-                if entry["miss_count"] >= MISS_LIMIT:
+                if reviewed:
+                    entry["miss_count"] = int(entry.get("miss_count") or 0) + 1
+                if reviewed and entry["miss_count"] >= MISS_LIMIT:
                     entry["status"] = "stale"
                     transitions["open_to_stale"] += 1
                 elif last_seen_at and (now - last_seen_at) > timedelta(days=STALE_DAYS):
@@ -150,7 +136,34 @@ def main():
             entry["last_seen_sha"] = head_sha
             entry["last_seen_at"] = now_iso()
             entry["miss_count"] = 0
+    return transitions
 
+
+def main():
+    if len(sys.argv) != 4:
+        print(f"usage: {sys.argv[0]} STATE_FILE HEAD_SHA SEEN_KEYS_JSON", file=sys.stderr)
+        sys.exit(2)
+    state_path, head_sha, seen_path = sys.argv[1:]
+
+    if os.path.exists(state_path):
+        with open(state_path) as f:
+            state = json.load(f)
+    else:
+        state = {"version": 1, "migrations": [], "findings": {}}
+
+    state.setdefault("findings", {})
+    state.setdefault("migrations", [])
+
+    with open(seen_path) as f:
+        seen_keys = set(json.load(f))
+
+    changed_path = os.environ.get("STATE_SWEEP_CHANGED_KEYS")
+    changed_keys = set()
+    if changed_path and os.path.exists(changed_path):
+        with open(changed_path) as f:
+            changed_keys = set(json.load(f))
+
+    transitions = sweep(state["findings"], head_sha, seen_keys, changed_keys)
     write_atomic(state_path, state)
 
     summary = ", ".join(f"{k}={v}" for k, v in transitions.items() if v)

@@ -10,8 +10,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 SKILL="$ROOT/skills/review-all/SKILL.md"
 REPORT="$ROOT/skills/review-all/references/phase-3-report.md"
+GATE="$ROOT/skills/review-all/references/phase-gate.md"
+MENU="$ROOT/skills/review-all/references/phase-4-menu.md"
 
-for f in "$SKILL" "$REPORT"; do
+for f in "$SKILL" "$REPORT" "$GATE" "$MENU"; do
   [[ -f "$f" ]] || { echo "check-run-scripts: missing file $f" >&2; exit 2; }
 done
 
@@ -26,7 +28,6 @@ need() {  # need <file> <ERE> <label>
 echo "check-run-scripts: asserting that SKILL.md calls the run scripts"
 
 # --- gates run in the workspace that owns the changed files ---
-need "$SKILL" 'scripts/workspaces\.py --root' "workspaces resolved from the changed files"
 need "$SKILL" 'Once per entry of `workspaces`' "Phase 1 loops over the workspaces"
 need "$SKILL" 'from inside that workspace' "gate commands run in the workspace directory"
 need "$SKILL" 'SKIP\(workspace cap\)' "workspaces beyond the cap are reported"
@@ -34,6 +35,38 @@ need "$REPORT" 'SKIP\(workspace cap\)' "report shows workspaces beyond the cap"
 
 # --- the rules cache is written by its script, never by hand ---
 need "$SKILL" 'scripts/rules-cache\.py write' "rules cache written by the script"
+
+# --- the run itself: plan, collect, close, in that order ---
+# Only command lines count: prose naming a script is not a call site.
+at() {  # at <ERE> : line of the first command matching it
+  grep -nE "^[[:space:]]*(gh pr diff .*\| )?python3 scripts/$1" "$SKILL" | head -1 | cut -d: -f1
+}
+previous=0
+for call in 'plan\.py' 'finalize\.py collect' 'finalize\.py close'; do
+  line="$(at "$call")"
+  if [[ -z "$line" ]]; then
+    echo "check-run-scripts: MISSING in SKILL.md: command calling $call" >&2
+    rc=1
+  elif [[ "$line" -le "$previous" ]]; then
+    echo "check-run-scripts: OUT OF ORDER in SKILL.md: $call (line $line)" >&2
+    rc=1
+  else
+    previous="$line"
+  fi
+done
+need "$SKILL" 'finalize\.py put' "results submitted with put"
+need "$REPORT" 'result\.json' "report rendered from result.json"
+need "$GATE" 'gate-verdict\.py < "<runDir>/export\.json"' "gate verdict read from export.json"
+need "$MENU" 'finalize\.py mark .*--status' "dismissals recorded by the script"
+need "$MENU" 'finalize\.py mark .*--outcome' "fix outcomes recorded by the script"
+need "$MENU" 'plan\.py .*--follow-up' "delta review planned as a follow-up"
+
+# --- helpers that plan.py and finalize.py now run: a direct call would do the work twice ---
+removed='checkpoint\.py (load|save)|python3 scripts/(select-files|select-agents|agent-order|workspaces|dedupe|state-sweep)\.py'
+if grep -rnE --include='*.md' "$removed" "$ROOT/skills/review-all" >&2; then
+  echo "check-run-scripts: a removed call is back (above)" >&2
+  rc=1
+fi
 
 if [[ $rc -eq 0 ]]; then
   echo "check-run-scripts: CLEAN"
