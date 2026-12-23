@@ -31,7 +31,7 @@ class TestTarget(RunCase):
         self.assertEqual(report["tree"], "worktree")
         self.assertEqual(report["counts"]["reviewable"], 3)
 
-    @unittest.skipIf(WINDOWS, "git on Windows checks symlinks out as files")
+    @unittest.skipIf(os.name == "nt", "git on Windows checks symlinks out as files")
     def test_a_type_change_is_one_file(self):
         self.commit({"src/a.py": SOURCE})
         os.symlink("src/a.py", os.path.join(self.repo, "link.py"))
@@ -518,6 +518,8 @@ class TestWindowsPaths(unittest.TestCase):
                          ["src/app/", "src/lib/", "docs", ""])
         with self.assertRaises(finalize.planning.PlanError):
             finalize.planning.scope_prefixes("..\\other", "C:\\repo", "--paths")
+        with self.assertRaisesRegex(finalize.planning.PlanError, "outside the repository"):
+            finalize.planning.scope_prefixes("D:\\other", "C:\\repo", "--paths")
 
     def test_own_files(self):
         settings = {"stateFile": ".claude/review-all/state.json", "historyFile": ".claude/review-all/history.jsonl",
@@ -528,6 +530,9 @@ class TestWindowsPaths(unittest.TestCase):
         self.assertEqual(own["files"], [".claude/review-all/state.json", ".claude/review-all/history.jsonl",
                                         ".claude/review-all/snooze.json", ".claude/review-all/gate-verdict.json",
                                         ".claude/review-all.json"])
+        where, own = finalize.planning.output_locations(settings, "C:\\repo", "D:\\main", None)
+        self.assertEqual(where["snoozeFile"], "D:\\main\\.claude\\review-all\\snooze.json")
+        self.assertEqual(own["files"][-1], ".claude/review-all/gate-verdict.json")
 
 
 if __name__ == "__main__":

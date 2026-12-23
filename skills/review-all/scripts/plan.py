@@ -39,7 +39,7 @@ import time
 
 from checkpoint import run_key
 from common import (SCRIPTS_DIR, SKILL_ROOT, edited_since, fs_path, git, is_own, load_sibling, now_iso,
-                    read_content, read_json, sha256_bytes, snapshot, state_root, unreviewed, write_atomic)
+                    program_path, read_content, read_json, sha256_bytes, snapshot, state_root, unreviewed, write_atomic)
 from workspaces import Workspaces
 
 selection = load_sibling("select-files.py")
@@ -269,8 +269,8 @@ def untracked_records(root, skip, max_bytes, exclude, include, exclude_rules, se
 
 def git_no_index(root, path):
     """`git diff --no-index` exits 1 when files differ, which common.git() would report as a failure."""
-    proc = subprocess.run(["git", "-C", root, "-c", "core.quotePath=false", "diff", "--no-index", *DIFF_FLAGS,
-                           "--", os.devnull, path], capture_output=True)
+    proc = subprocess.run([program_path("git"), "-C", root, "-c", "core.quotePath=false", "diff", "--no-index",
+                           *DIFF_FLAGS, "--", os.devnull, path], capture_output=True)
     return text_of(proc.stdout) if proc.returncode in (0, 1) and proc.stdout else None
 
 
@@ -327,9 +327,12 @@ def scope_prefixes(text, root, option):
     """Prefixes of --paths or --exclude, relative to the root however they were spelled; '' is all of it."""
     prefixes = []
     for given in filter(None, (part.strip() for part in text.split(","))):
-        path = os.path.relpath(os.path.join(root, given), root)
-        if path.split(os.sep)[0] == ".." and os.path.isabs(given):
-            path = os.path.relpath(os.path.realpath(given), root)
+        try:
+            path = os.path.relpath(os.path.join(root, given), root)
+            if path.split(os.sep)[0] == ".." and os.path.isabs(given):
+                path = os.path.relpath(os.path.realpath(given), root)
+        except ValueError:  # another drive on Windows
+            path = ".."
         if path.split(os.sep)[0] == "..":
             raise PlanError(f"{option} {given} is outside the repository; prefixes start at its root")
         prefixes.append("" if path == "." else path.replace(os.sep, "/") + "/" * given.endswith(("/", os.sep)))
@@ -615,11 +618,17 @@ def output_locations(settings, root, history_root, config_path):
     where = {key: os.path.join(history_root, settings[key]) for key in ("stateFile", "historyFile", "snoozeFile")}
     where |= {key: os.path.join(root, settings[key]) for key in ("checkpointDir", "gateVerdictFile", "outputDir")}
     where = {key: os.path.normpath(path) for key, path in where.items()}
-    relative = {key: os.path.relpath(path, root).replace(os.sep, "/") for key, path in where.items()}
+
+    def from_root(path):
+        try:
+            return os.path.relpath(path, root).replace(os.sep, "/")
+        except ValueError:  # another drive on Windows: the main checkout of a linked worktree
+            return path
+    relative = {key: from_root(path) for key, path in where.items()}
     dirs = [relative[key] + "/" for key in ("checkpointDir", "outputDir") if relative[key] != "."]
     files = [relative[key] for key in ("stateFile", "historyFile", "snoozeFile", "gateVerdictFile")]
     if config_path:
-        files.append(os.path.relpath(config_path, root).replace(os.sep, "/"))
+        files.append(from_root(config_path))
     # A linked history stays a link: writing replaces the file the path names.
     where |= {key: os.path.realpath(where[key]) for key in ("stateFile", "historyFile")}
     return where, {"dirs": dirs, "files": files}

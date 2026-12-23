@@ -8,7 +8,7 @@ import unittest
 
 from run_case import SCRIPTS  # noqa: F401 — puts the scripts on the path
 
-from common import bash_path
+from common import program_path
 
 SCRIPT = os.path.join(
     os.path.dirname(__file__), "..", "skills", "review-all", "scripts",
@@ -90,7 +90,7 @@ class TestMaterialize(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         repo = p.stdout.strip()
         discover = os.path.join(os.path.dirname(SCRIPT), "discover.sh")
-        out = subprocess.run([bash_path(), discover, repo], capture_output=True, text=True)
+        out = subprocess.run([program_path("bash"), discover, repo], capture_output=True, text=True)
         disc = json.loads(out.stdout)
         self.assertEqual(disc["cache"]["status"], "HIT", disc["cache"])
         self.assertEqual(disc["cachedProfile"]["rules"]["global"], "Never use eval")
