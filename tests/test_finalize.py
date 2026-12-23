@@ -10,7 +10,7 @@ from unittest import mock
 from run_case import ENV, SCRIPTS, SOURCE, WINDOWS, RunCase, finding, verdict
 
 import finalize
-from common import bash_path, load_sibling
+from common import program_path, load_sibling
 
 KEY = "missing-null-check:src/a.py:load"
 
@@ -99,7 +99,7 @@ class TestPut(ReviewCase):
         for prompt, items in ((report["slots"][0]["prompt"], []), (batch["prompt"], [verdict("02-bugs-security:F1")])):
             with open(prompt, encoding="utf-8") as fh:
                 command = next(line for line in fh if line.startswith("python3 ")).split(" <<")[0]
-            proc = subprocess.run([bash_path(), "-c", command], input=json.dumps(items), capture_output=True,
+            proc = subprocess.run([program_path("bash"), "-c", command], input=json.dumps(items), capture_output=True,
                                   text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
 

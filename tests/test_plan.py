@@ -530,6 +530,9 @@ class TestWindowsPaths(unittest.TestCase):
         self.assertEqual(own["files"], [".claude/review-all/state.json", ".claude/review-all/history.jsonl",
                                         ".claude/review-all/snooze.json", ".claude/review-all/gate-verdict.json",
                                         ".claude/review-all.json"])
+        where, own = finalize.planning.output_locations(settings, "C:\\repo", "D:\\main", None)
+        self.assertEqual(where["snoozeFile"], "D:\\main\\.claude\\review-all\\snooze.json")
+        self.assertEqual(own["files"][-1], ".claude/review-all/gate-verdict.json")
 
 
 if __name__ == "__main__":

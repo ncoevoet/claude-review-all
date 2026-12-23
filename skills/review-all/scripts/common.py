@@ -4,6 +4,7 @@ Imported, never executed: workspaces.py, rules-cache.py, checkpoint.py, plan.py,
 """
 
 import datetime
+import functools
 import hashlib
 import importlib.util
 import json
@@ -41,16 +42,17 @@ def replace_file(source, target):
             time.sleep(REPLACE_PAUSE_SECONDS)
 
 
-def bash_path():
-    """The bash on PATH. Windows, given the bare name, first runs System32's WSL launcher, and shutil.which()
-    there first takes one from the current directory: the reviewed repository."""
+@functools.cache
+def program_path(name):
+    """The program on PATH. Windows, given a bare name, first looks in the current directory, the reviewed
+    repository, and in System32, where bash is WSL's launcher; shutil.which() there does the first too."""
     if os.name != "nt":
-        return "bash"
+        return name
     for folder in filter(os.path.isabs, os.environ.get("PATH", "").split(os.pathsep)):
-        path = os.path.join(folder, "bash.exe")
-        if os.path.isfile(path):
+        path = os.path.join(folder, name + ".exe")
+        if os.path.basename(os.path.normpath(folder)).lower() != "system32" and os.path.isfile(path):
             return path
-    return "bash"
+    raise FileNotFoundError(f"{name}.exe is not on PATH")
 
 
 def write_atomic(path, content):
@@ -80,7 +82,7 @@ def load_sibling(filename):
 
 def git(args, cwd, check=True):
     """Run git in `cwd` and return its stdout as bytes; None when it fails and `check` is off."""
-    proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True)
+    proc = subprocess.run([program_path("git"), "-C", cwd, *args], capture_output=True)
     if proc.returncode != 0:
         if check:
             message = proc.stderr.decode("utf-8", "replace").strip()

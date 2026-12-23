@@ -34,7 +34,7 @@ import os
 import subprocess
 import sys
 
-from common import SCRIPTS_DIR, bash_path
+from common import SCRIPTS_DIR, program_path
 
 GATE_KEYS = ("test", "lint", "typecheck")
 DEFAULT_MAX_WORKSPACES = 4
@@ -51,7 +51,7 @@ def has_manifest(directory):
 
 
 def run_probe(script, directory):
-    proc = subprocess.run([bash_path(), os.path.join(SCRIPTS_DIR, script), directory],
+    proc = subprocess.run([program_path("bash"), os.path.join(SCRIPTS_DIR, script), directory],
                           capture_output=True, text=True)
     try:
         return json.loads(proc.stdout)
@@ -134,7 +134,10 @@ def main():
         return 2
     resolver = Workspaces(args.root)
     if args.dir is not None:
-        relative = os.path.relpath(os.path.realpath(os.path.join(args.root, args.dir)), resolver.root)
+        try:
+            relative = os.path.relpath(os.path.realpath(os.path.join(args.root, args.dir)), resolver.root)
+        except ValueError:  # another drive on Windows, outside the root like ../
+            relative = "."
         workspace = resolver.owner("" if relative == "." else relative)
         result = {"workspace": workspace, **resolver.describe(workspace)}
     else:

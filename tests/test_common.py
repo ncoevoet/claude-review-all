@@ -9,17 +9,30 @@ from run_case import RunCase
 import common
 
 
-class TestBashPath(RunCase):
-    def test_windows_never_takes_bash_from_the_reviewed_repository(self):
+class TestProgramPath(RunCase):
+    def test_windows_never_runs_a_program_of_the_reviewed_repository(self):
         tools = os.path.join(self.tmp, "tools")
-        self.write("bash.exe", "planted\n")
-        self.write("bash.exe", "real\n", root=tools)
+        system = os.path.join(self.tmp, "Windows", "System32")
+        for name in ("bash.exe", "git.exe"):
+            self.write(name, "planted\n")
+        self.write("git.exe", "real\n", root=tools)
+        self.write("bash.exe", "WSL's launcher\n", root=system)
         windows = types.SimpleNamespace(name="nt", path=os.path, pathsep=os.pathsep,
-                                        environ={"PATH": os.pathsep.join((".", "", tools))})
+                                        environ={"PATH": os.pathsep.join((".", "", system, tools))})
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.repo)
+        find = common.program_path.__wrapped__
         with mock.patch.object(common, "os", windows):
-            self.assertEqual(common.bash_path(), os.path.join(tools, "bash.exe"))
+            self.assertEqual(find("git"), os.path.join(tools, "git.exe"))
+            with self.assertRaises(FileNotFoundError):
+                find("bash")
+
+    @unittest.skipUnless(os.name == "nt", "only Windows looks in the current directory")
+    def test_git_calls_do_not_run_the_one_of_the_reviewed_repository(self):
+        self.write("git.exe", "planted\n")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        self.assertIn(b"git version", common.git(["--version"], self.repo))
 
 
 class TestSnapshot(RunCase):

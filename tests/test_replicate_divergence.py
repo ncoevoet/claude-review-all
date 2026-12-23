@@ -11,7 +11,7 @@ import unittest
 
 from run_case import SCRIPTS  # noqa: F401 — puts the scripts on the path
 
-from common import bash_path
+from common import program_path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "skills", "review-all", "scripts", "replicate-divergence.py")
@@ -247,7 +247,7 @@ class TestJudgeParity(Base):
             path = os.path.join(self.tmp, "j%d.txt" % i)
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text)
-            bash = subprocess.run([bash_path(), "-c", self.RUNNER_EXPR, "_", path],
+            bash = subprocess.run([program_path("bash"), "-c", self.RUNNER_EXPR, "_", path],
                                   capture_output=True, text=True).stdout.strip()
             self.assertEqual(rd.judge_verdict(path), bash, repr(text))
 
