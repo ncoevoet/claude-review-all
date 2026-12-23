@@ -8,7 +8,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 import time
@@ -43,8 +42,15 @@ def replace_file(source, target):
 
 
 def bash_path():
-    """The bash on PATH: given the bare name, Windows runs System32's WSL launcher before it looks there."""
-    return shutil.which("bash") or "bash"
+    """The bash on PATH. Windows, given the bare name, first runs System32's WSL launcher, and shutil.which()
+    there first takes one from the current directory: the reviewed repository."""
+    if os.name != "nt":
+        return "bash"
+    for folder in filter(os.path.isabs, os.environ.get("PATH", "").split(os.pathsep)):
+        path = os.path.join(folder, "bash.exe")
+        if os.path.isfile(path):
+            return path
+    return "bash"
 
 
 def write_atomic(path, content):

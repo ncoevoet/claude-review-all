@@ -1058,7 +1058,8 @@ class TestWindowsPaths(unittest.TestCase):
             self.assertEqual(finalize.repo_path("C:\\repo", given), "src/a.py", given)
 
     def test_a_path_outside_the_repository_is_refused(self):
-        for given in ("..", "../x.py", "..\\x.py", "src\\..\\..\\x.py", "C:\\other\\x.py", "D:\\repo\\x.py"):
+        for given in ("..", "../x.py", "..\\x.py", "src\\..\\..\\x.py", "C:\\other\\x.py", "D:\\repo\\x.py",
+                      "C:..\\..\\x.py", "D:x.py"):
             with self.assertRaises(ValueError, msg=given):
                 finalize.repo_path("C:\\repo", given)
 

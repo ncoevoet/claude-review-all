@@ -327,9 +327,12 @@ def scope_prefixes(text, root, option):
     """Prefixes of --paths or --exclude, relative to the root however they were spelled; '' is all of it."""
     prefixes = []
     for given in filter(None, (part.strip() for part in text.split(","))):
-        path = os.path.relpath(os.path.join(root, given), root)
-        if path.split(os.sep)[0] == ".." and os.path.isabs(given):
-            path = os.path.relpath(os.path.realpath(given), root)
+        try:
+            path = os.path.relpath(os.path.join(root, given), root)
+            if path.split(os.sep)[0] == ".." and os.path.isabs(given):
+                path = os.path.relpath(os.path.realpath(given), root)
+        except ValueError:  # another drive on Windows
+            path = ".."
         if path.split(os.sep)[0] == "..":
             raise PlanError(f"{option} {given} is outside the repository; prefixes start at its root")
         prefixes.append("" if path == "." else path.replace(os.sep, "/") + "/" * given.endswith(("/", os.sep)))

@@ -1,11 +1,25 @@
 """Unit tests for scripts/common.py: which files changed since a run was planned, and where history lives."""
 import os
+import types
 import unittest
 from unittest import mock
 
 from run_case import RunCase
 
 import common
+
+
+class TestBashPath(RunCase):
+    def test_windows_never_takes_bash_from_the_reviewed_repository(self):
+        tools = os.path.join(self.tmp, "tools")
+        self.write("bash.exe", "planted\n")
+        self.write("bash.exe", "real\n", root=tools)
+        windows = types.SimpleNamespace(name="nt", path=os.path, pathsep=os.pathsep,
+                                        environ={"PATH": os.pathsep.join((".", "", tools))})
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        with mock.patch.object(common, "os", windows):
+            self.assertEqual(common.bash_path(), os.path.join(tools, "bash.exe"))
 
 
 class TestSnapshot(RunCase):

@@ -6,9 +6,15 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+
+from run_case import WINDOWS
+
+import common
 
 SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "skills", "review-all", "scripts")
 SCRIPT = os.path.join(SCRIPTS, "rules-cache.py")
+rules_cache = common.load_sibling("rules-cache.py")
 
 
 class TestRulesCache(unittest.TestCase):
@@ -46,6 +52,16 @@ class TestRulesCache(unittest.TestCase):
         status, profile = self.check()
         self.assertEqual((status, profile["rules"]["global"]), ("HIT", "never eval"))
         self.assertEqual(sorted(profile["sources"]), ["CLAUDE.md", "docs/guide.md"])
+
+    def test_a_byte_that_is_not_utf8_is_kept(self):
+        p = subprocess.run([sys.executable, SCRIPT, "write", "--root", self.root], input=b"caf\xe9", capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.check()[1]["rules"]["global"], "caf\udce9")
+
+    def test_a_source_on_another_drive_keeps_its_path(self):
+        with mock.patch.object(rules_cache, "os", WINDOWS):
+            self.assertEqual(rules_cache.source_key("D:\\repo", "C:\\shared\\rules.md"), "C:\\shared\\rules.md")
+            self.assertEqual(rules_cache.source_key("D:\\repo", "docs\\guide.md"), "docs/guide.md")
 
     def test_module_claude_md_edit_keeps_the_hit(self):
         self.save("CLAUDE.md")

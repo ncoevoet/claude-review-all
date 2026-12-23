@@ -123,9 +123,12 @@ def check_fields(item, required, optional):
 
 def repo_path(root, path):
     """Repo-relative form, `/` as in git, of a path an agent wrote; ValueError when it leaves the repository."""
-    relative = os.path.relpath(path, root) if os.path.isabs(path) else os.path.normpath(path)
+    try:
+        relative = os.path.relpath(path, root) if os.path.isabs(path) else os.path.normpath(path)
+    except ValueError:  # another drive on Windows
+        relative = ".."
     relative = relative.replace(os.sep, "/")
-    if relative == ".." or relative.startswith(("../", "/")) or os.path.isabs(relative):
+    if relative == ".." or relative.startswith(("../", "/")) or os.path.splitdrive(relative)[0]:
         raise ValueError(f"`file` must be inside the repository, not {path!r}")
     return relative
 
