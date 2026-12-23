@@ -26,17 +26,20 @@ import argparse
 import contextlib
 import datetime
 import difflib
+import errno
 import glob
 import json
 import os
 import re
 import statistics
 import sys
+import time
 
 try:
     import fcntl
-except ImportError:  # Windows: no advisory lock, writes stay atomic
+except ImportError:  # Windows
     fcntl = None
+    import msvcrt
 
 import plan as planning
 from common import (edited_since, fs_path, git, load_sibling, now_iso, read_content, read_json,
@@ -56,6 +59,7 @@ VERDICTS = ("keep", "appendix", "drop", "unverified")
 OUTCOMES = ("applied", "manual", "skipped", "guardrail-blocked")
 KEEP_SCORE, APPENDIX_SCORE, GATE_SCORE = 75, 50, 90
 RECURRING_HEADS = 3
+LOCK_PAUSE_SECONDS = 0.02
 ESCALATED = {"SUGGESTED": "DEBT", "DEBT": "IMPORTANT", "IMPORTANT": "CRITICAL"}
 PLACE_FIELDS = ("status", "severity", "file_line", "code_hash", "last_seen_at", "wontfix_reason")
 SECTIONS = (*(name.lower() for name in SEVERITIES), "unverified", "appendix")
@@ -66,7 +70,7 @@ FINDING_OPTIONAL = ("pre_existing",)
 PROVENANCE = ("command", "exit", "at")
 VERDICT_REQUIRED = ("finding_id", "score", "verdict", "claim_class", "reason")
 VERDICT_OPTIONAL = ("root_cause_key", "needs_observation", "reread_evidence", "cross_confirmed_by")
-FENCE_RE = re.compile(r"\s*```\w*\n(.*)\n```\s*", re.S)
+FENCE_RE = re.compile(r"\s*```\w*\r?\n(.*)\n```\s*", re.S)
 VERIFY_SLOT_RE = re.compile(r"verify/(\w[\w.-]*)")
 MIGRATION = "snooze-v1"
 
@@ -328,7 +332,21 @@ def locked(path):
     with open(path + ".lock", "w", encoding="utf-8") as fh:
         if fcntl:
             fcntl.flock(fh, fcntl.LOCK_EX)
-        yield
+            yield
+            return
+        while True:  # msvcrt's own waiting mode gives up after ten seconds
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as ex:
+                if ex.errno not in (errno.EACCES, errno.EDEADLK):
+                    raise
+                time.sleep(LOCK_PAUSE_SECONDS)
+        try:
+            yield
+        finally:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def load_state(path):

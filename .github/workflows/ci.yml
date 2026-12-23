@@ -25,3 +25,19 @@ jobs:
 
       - name: Test suite
         run: bash tests/run.sh
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Python tests
+        working-directory: tests
+        run: python3 -m unittest discover -s . -p "test_*.py"

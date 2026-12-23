@@ -8,11 +8,15 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+import time
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 SKILL_ROOT = os.path.dirname(SCRIPTS_DIR)
+REPLACE_ATTEMPTS = 50
+REPLACE_PAUSE_SECONDS = 0.02
 # What the skill writes next to the reviewed code. Older versions wrote it below the invocation directory.
 OWN_PARTS = (".claude/review-all.json", ".claude/review-all/", ".claude/cache/", ".claude/reports/")
 
@@ -26,6 +30,23 @@ def sha256_file(path):
         return sha256_bytes(fh.read())
 
 
+def replace_file(source, target):
+    """os.replace(), tried again while Windows refuses it because another process has the target open."""
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(REPLACE_PAUSE_SECONDS)
+
+
+def bash_path():
+    """The bash on PATH: given the bare name, Windows runs System32's WSL launcher before it looks there."""
+    return shutil.which("bash") or "bash"
+
+
 def write_atomic(path, content):
     """Write text, or any JSON-serialisable object, through a rename in the same directory."""
     directory = os.path.dirname(os.path.abspath(path))
@@ -35,7 +56,7 @@ def write_atomic(path, content):
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
             fh.write(text)
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     except BaseException:
         os.unlink(tmp)
         raise

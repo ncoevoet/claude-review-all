@@ -55,7 +55,7 @@ class RunCase(unittest.TestCase):
     # --- plan.py ---
     def plan_raw(self, *args, cwd=None, stdin=None):
         return subprocess.run([sys.executable, os.path.join(SCRIPTS, "plan.py"), *args], cwd=cwd or self.repo,
-                              env=ENV, input=stdin, capture_output=True, text=True)
+                              env=ENV, input=stdin, capture_output=True, encoding="utf-8")
 
     def plan(self, *args, cwd=None, stdin=None):
         proc = self.plan_raw(*args, cwd=cwd, stdin=stdin)
@@ -69,7 +69,8 @@ class RunCase(unittest.TestCase):
     # --- finalize.py ---
     def finalize(self, command, run_dir, *args, stdin=""):
         return subprocess.run([sys.executable, os.path.join(SCRIPTS, "finalize.py"), command, "--run-dir", run_dir,
-                               *args], cwd=self.repo, env=ENV, input=stdin, capture_output=True, text=True)
+                               *args], cwd=self.repo, env=ENV, input=stdin, capture_output=True,
+                              encoding="utf-8")
 
     def ok(self, command, run_dir, *args, stdin="", code=0):
         proc = self.finalize(command, run_dir, *args, stdin=stdin)

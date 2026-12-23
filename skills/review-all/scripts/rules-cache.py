@@ -92,7 +92,7 @@ def cmd_check(args):
 
 
 def cmd_write(args):
-    rules = sys.stdin.read()
+    rules = sys.stdin.buffer.read().decode("utf-8")  # not the code page Windows gives stdin
     if not rules.strip():
         print("rules-cache: empty rules text on stdin", file=sys.stderr)
         return 2

@@ -39,8 +39,9 @@ state-file.md step 3); this script owns the sweep (step 4).
 import json
 import os
 import sys
-import tempfile
 from datetime import datetime, timezone, timedelta
+
+from common import write_atomic
 
 STALE_DAYS = 30
 MISS_LIMIT = 2
@@ -57,18 +58,6 @@ def parse_iso(s):
         return None
     # Older entries hold a bare date; comparing it with an aware "now" would raise.
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-def write_atomic(path, obj):
-    d = os.path.dirname(path) or "."
-    os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".state.", dir=d)
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(obj, f, indent=2)
-        os.replace(tmp, path)
-    except Exception:
-        os.unlink(tmp)
-        raise
 
 def sweep(findings, head_sha, seen_keys, changed_keys, in_scope=None):
     """Apply the lifecycle transitions to `findings` in place and return how many of each.
@@ -147,7 +136,7 @@ def main():
     state_path, head_sha, seen_path = sys.argv[1:]
 
     if os.path.exists(state_path):
-        with open(state_path) as f:
+        with open(state_path, encoding="utf-8") as f:
             state = json.load(f)
     else:
         state = {"version": 1, "migrations": [], "findings": {}}
@@ -155,13 +144,13 @@ def main():
     state.setdefault("findings", {})
     state.setdefault("migrations", [])
 
-    with open(seen_path) as f:
+    with open(seen_path, encoding="utf-8") as f:
         seen_keys = set(json.load(f))
 
     changed_path = os.environ.get("STATE_SWEEP_CHANGED_KEYS")
     changed_keys = set()
     if changed_path and os.path.exists(changed_path):
-        with open(changed_path) as f:
+        with open(changed_path, encoding="utf-8") as f:
             changed_keys = set(json.load(f))
 
     transitions = sweep(state["findings"], head_sha, seen_keys, changed_keys)
