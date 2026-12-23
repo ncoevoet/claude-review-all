@@ -49,7 +49,7 @@ def root_sources(root):
 def source_key(root, source):
     absolute = os.path.normpath(os.path.join(root, os.path.expanduser(source)))
     relative = os.path.relpath(absolute, root)
-    return absolute if relative == ".." or relative.startswith(".." + os.sep) else relative
+    return absolute if relative == ".." or relative.startswith(".." + os.sep) else relative.replace(os.sep, "/")
 
 
 def source_unchanged(root, key, digest):
