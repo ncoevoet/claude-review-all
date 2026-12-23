@@ -1,6 +1,7 @@
 """Unit tests for scripts/common.py: which files changed since a run was planned, and where history lives."""
 import os
 import unittest
+from unittest import mock
 
 from run_case import RunCase
 
@@ -68,6 +69,32 @@ class TestStateRoot(RunCase):
 
 
 class TestWriteAtomic(RunCase):
+    def refused(self, times, name="nt"):
+        """write_atomic() while another process keeps the target open for `times` attempts → attempts made."""
+        path = os.path.join(self.tmp, "state.json")
+        replace, answers = os.replace, [PermissionError(13, "in use")] * times
+        with mock.patch.object(common.os, "name", name), mock.patch.object(common.time, "sleep"), \
+                mock.patch.object(common.os, "replace", side_effect=lambda *a: self.answer(answers, replace, a)) as calls:
+            common.write_atomic(path, {"a": 1})
+        self.assertEqual(common.read_json(path), {"a": 1})
+        return calls.call_count
+
+    @staticmethod
+    def answer(answers, replace, args):
+        if answers:
+            raise answers.pop()
+        return replace(*args)
+
+    def test_windows_tries_again_while_the_target_is_open(self):
+        self.assertEqual(self.refused(3), 4)
+
+    def test_a_target_that_stays_closed_to_us_is_an_error(self):
+        with self.assertRaises(PermissionError):
+            self.refused(common.REPLACE_ATTEMPTS)
+        with self.assertRaises(PermissionError):
+            self.refused(1, name="posix")
+        self.assertEqual(os.listdir(self.tmp), ["repo"])
+
     def test_a_failed_write_leaves_the_file_alone(self):
         path = os.path.join(self.repo, "x.json")
         common.write_atomic(path, {"a": 1})

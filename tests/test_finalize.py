@@ -10,7 +10,7 @@ from unittest import mock
 from run_case import ENV, SCRIPTS, SOURCE, WINDOWS, RunCase, finding, verdict
 
 import finalize
-from common import load_sibling
+from common import bash_path, load_sibling
 
 KEY = "missing-null-check:src/a.py:load"
 
@@ -75,6 +75,9 @@ class TestPut(ReviewCase):
         self.assertEqual(reply, {"slot": "01-standards", "stored": 2, "important": 1, "debt": 1})
         self.assertEqual(self.submit("```json\n" + json.dumps([finding()]) + "\n```\n").returncode, 0)
 
+    def test_an_array_fenced_with_windows_line_ends(self):
+        self.assertEqual(finalize.parse_array("```json\r\n[]\r\n```\r\n"), [])
+
     def test_text_survives_unchanged(self):
         evidence = "`code` $HOME \"q\" 'q' \\n ``` <b> é"
         self.put(self.run_dir, "01-standards", [finding(evidence=evidence)])
@@ -96,7 +99,8 @@ class TestPut(ReviewCase):
         for prompt, items in ((report["slots"][0]["prompt"], []), (batch["prompt"], [verdict("02-bugs-security:F1")])):
             with open(prompt, encoding="utf-8") as fh:
                 command = next(line for line in fh if line.startswith("python3 ")).split(" <<")[0]
-            proc = subprocess.run(command, shell=True, input=json.dumps(items), capture_output=True, text=True)
+            proc = subprocess.run([bash_path(), "-c", command], input=json.dumps(items), capture_output=True,
+                                  text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_harmless_variations_are_normalised(self):

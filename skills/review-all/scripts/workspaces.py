@@ -34,7 +34,7 @@ import os
 import subprocess
 import sys
 
-from common import SCRIPTS_DIR
+from common import SCRIPTS_DIR, bash_path
 
 GATE_KEYS = ("test", "lint", "typecheck")
 DEFAULT_MAX_WORKSPACES = 4
@@ -51,7 +51,7 @@ def has_manifest(directory):
 
 
 def run_probe(script, directory):
-    proc = subprocess.run(["bash", os.path.join(SCRIPTS_DIR, script), directory],
+    proc = subprocess.run([bash_path(), os.path.join(SCRIPTS_DIR, script), directory],
                           capture_output=True, text=True)
     try:
         return json.loads(proc.stdout)

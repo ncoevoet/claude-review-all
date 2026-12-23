@@ -31,6 +31,7 @@ class TestTarget(RunCase):
         self.assertEqual(report["tree"], "worktree")
         self.assertEqual(report["counts"]["reviewable"], 3)
 
+    @unittest.skipIf(WINDOWS, "git on Windows checks symlinks out as files")
     def test_a_type_change_is_one_file(self):
         self.commit({"src/a.py": SOURCE})
         os.symlink("src/a.py", os.path.join(self.repo, "link.py"))
@@ -43,6 +44,7 @@ class TestTarget(RunCase):
     def test_mode_only_change_and_empty_file(self):
         self.commit({"run me.sh": "x\n"})
         os.chmod(os.path.join(self.repo, "run me.sh"), 0o755)
+        self.git("update-index", "--chmod=+x", "run me.sh")  # Windows has no executable bit on disk
         self.write("empty.py", "")
         self.git("add", "empty.py")
         self.assertEqual(sorted(self.paths(self.plan("--", "HEAD"))), [["A", "empty.py"], ["M", "run me.sh"]])
@@ -342,7 +344,7 @@ class TestSlots(RunCase):
         self.assertEqual(listed[0], os.path.join(self.repo, "REVIEW.md"))
         self.assertTrue(listed[-1].endswith("slices/02-bugs-security.diff"))
         self.assertEqual([p for p in listed if not os.path.exists(p)], [os.path.join(report["runDir"], "brief.md")])
-        self.assertIn("finalize.py put", prompt)
+        self.assertRegex(prompt, r"finalize\.py'? put")  # quoted when the path needs it
         shared = self.plan_file(report, "prompts/_shared.md")
         self.assertIn("🟡 DEBT: no limit", shared)
         self.assertIn("🔵 SUGGESTED: max 7 per agent", shared)
@@ -466,7 +468,7 @@ class TestHistoryAndFollowUp(RunCase):
         self.write("src/a.py", edited(), root=linked)
         report = self.plan("--", "HEAD", cwd=linked)
         self.assertEqual(report["stateRoot"], self.repo)
-        self.assertTrue(report["runDir"].startswith(linked + "/"))
+        self.assertTrue(report["runDir"].startswith(linked + os.sep))
 
     def test_follow_up_sees_an_uncommitted_fix_on_a_clean_branch(self):
         self.commit({"src/a.py": SOURCE, "src/b.py": SOURCE})

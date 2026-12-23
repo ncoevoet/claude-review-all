@@ -49,7 +49,7 @@ def root_sources(root):
 def source_key(root, source):
     absolute = os.path.normpath(os.path.join(root, os.path.expanduser(source)))
     relative = os.path.relpath(absolute, root)
-    return absolute if relative == ".." or relative.startswith(".." + os.sep) else relative
+    return absolute if relative == ".." or relative.startswith(".." + os.sep) else relative.replace(os.sep, "/")
 
 
 def source_unchanged(root, key, digest):
@@ -92,7 +92,7 @@ def cmd_check(args):
 
 
 def cmd_write(args):
-    rules = sys.stdin.read()
+    rules = sys.stdin.buffer.read().decode("utf-8")  # not the code page Windows gives stdin
     if not rules.strip():
         print("rules-cache: empty rules text on stdin", file=sys.stderr)
         return 2
