@@ -118,8 +118,9 @@ def check_fields(item, required, optional):
 
 
 def repo_path(root, path):
-    """Repo-relative form of a path an agent wrote; ValueError when it leaves the repository."""
+    """Repo-relative form, `/` as in git, of a path an agent wrote; ValueError when it leaves the repository."""
     relative = os.path.relpath(path, root) if os.path.isabs(path) else os.path.normpath(path)
+    relative = relative.replace(os.sep, "/")
     if relative == ".." or relative.startswith("../") or os.path.isabs(relative):
         raise ValueError(f"`file` must be inside the repository, not {path!r}")
     return relative
@@ -439,7 +440,7 @@ def recurrences(history, head):
 def canonical_key(key, path):
     """Lower-case category, and the finding's own path when the key names the same file differently."""
     category, file, symbol = key.split(":", 2)
-    file = os.path.normpath(file) if file else file
+    file = os.path.normpath(file).replace(os.sep, "/") if file else file
     if path and (file == path or path.endswith("/" + file) or file.endswith("/" + path)):
         file = path
     return f"{category.strip().lower()}:{file}:{symbol.strip()}"

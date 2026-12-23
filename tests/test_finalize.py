@@ -5,8 +5,9 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
-from run_case import ENV, SCRIPTS, SOURCE, RunCase, finding, verdict
+from run_case import ENV, SCRIPTS, SOURCE, WINDOWS, RunCase, finding, verdict
 
 import finalize
 from common import load_sibling
@@ -1042,6 +1043,25 @@ class TestApplyRefused(ReviewCase):
         self.assertIn("does not end at HEAD", self.reason("--", "HEAD~2..HEAD~1"))
         self.write("src/a.py", edited(10, 12, 14))
         self.assertIn("src/a.py", self.reason("--", "HEAD~1..HEAD"))
+
+
+@mock.patch.object(finalize, "os", WINDOWS)
+class TestWindowsPaths(unittest.TestCase):
+    """git names files with `/` everywhere; `os.path` on Windows answers with a backslash."""
+
+    def test_a_path_is_spelled_as_git_spells_it(self):
+        for given in ("src/a.py", "src\\a.py", "./src/a.py", "C:\\repo\\src\\a.py", "C:/repo/src/a.py"):
+            self.assertEqual(finalize.repo_path("C:\\repo", given), "src/a.py", given)
+
+    def test_a_path_outside_the_repository_is_refused(self):
+        for given in ("..", "../x.py", "..\\x.py", "src\\..\\..\\x.py", "C:\\other\\x.py", "D:\\repo\\x.py"):
+            with self.assertRaises(ValueError, msg=given):
+                finalize.repo_path("C:\\repo", given)
+
+    def test_one_root_cause_has_one_key(self):
+        for given in ("src/a.py", "src\\a.py", "a.py", "repo\\src\\a.py"):
+            self.assertEqual(finalize.canonical_key(f"Missing-Null-Check:{given}:load", "src/a.py"), KEY, given)
+        self.assertEqual(finalize.canonical_key("dry:lib\\b.py:load", "src/a.py"), "dry:lib/b.py:load")
 
 
 if __name__ == "__main__":

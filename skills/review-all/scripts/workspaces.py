@@ -96,7 +96,7 @@ class Workspaces:
                 continue
             ecosystem = toolchain["ecosystem"]
             if count > best_count:
-                best, best_count = os.path.relpath(candidate, self.root), count
+                best, best_count = os.path.relpath(candidate, self.root).replace(os.sep, "/"), count
         return best
 
     def describe(self, workspace):

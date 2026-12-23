@@ -332,7 +332,7 @@ def scope_prefixes(text, root, option):
             path = os.path.relpath(os.path.realpath(given), root)
         if path.split(os.sep)[0] == "..":
             raise PlanError(f"{option} {given} is outside the repository; prefixes start at its root")
-        prefixes.append("" if path == "." else path + "/" * given.endswith("/"))
+        prefixes.append("" if path == "." else path.replace(os.sep, "/") + "/" * given.endswith(("/", os.sep)))
     return prefixes
 
 
@@ -615,11 +615,11 @@ def output_locations(settings, root, history_root, config_path):
     where = {key: os.path.join(history_root, settings[key]) for key in ("stateFile", "historyFile", "snoozeFile")}
     where |= {key: os.path.join(root, settings[key]) for key in ("checkpointDir", "gateVerdictFile", "outputDir")}
     where = {key: os.path.normpath(path) for key, path in where.items()}
-    relative = {key: os.path.relpath(path, root) for key, path in where.items()}
+    relative = {key: os.path.relpath(path, root).replace(os.sep, "/") for key, path in where.items()}
     dirs = [relative[key] + "/" for key in ("checkpointDir", "outputDir") if relative[key] != "."]
     files = [relative[key] for key in ("stateFile", "historyFile", "snoozeFile", "gateVerdictFile")]
     if config_path:
-        files.append(os.path.relpath(config_path, root))
+        files.append(os.path.relpath(config_path, root).replace(os.sep, "/"))
     # A linked history stays a link: writing replaces the file the path names.
     where |= {key: os.path.realpath(where[key]) for key in ("stateFile", "historyFile")}
     return where, {"dirs": dirs, "files": files}

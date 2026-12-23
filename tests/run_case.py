@@ -1,10 +1,12 @@
 """Shared by test_plan.py and test_finalize.py: a scratch repository and the two scripts run on it."""
 import json
+import ntpath
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 SCRIPTS = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "skills", "review-all", "scripts"))
@@ -16,6 +18,8 @@ ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.de
        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
 SOURCE = "".join(f"line {n}\n" for n in range(1, 31))
+# What a script's `os` answers about paths on Windows, for the functions that only compute them.
+WINDOWS = types.SimpleNamespace(path=ntpath, sep="\\")
 
 
 class RunCase(unittest.TestCase):

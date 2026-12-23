@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest import mock
 
-from run_case import ENV, SOURCE, RunCase, finding, finalize
+from run_case import ENV, SOURCE, WINDOWS, RunCase, finding, finalize
 
 
 def edited(line=10, source=SOURCE):
@@ -505,6 +505,27 @@ class TestHistoryAndFollowUp(RunCase):
         self.write("src/a.py", edited(20, edited()))
         follow = self.plan("--follow-up", report["runDir"])
         self.assertEqual((follow["base"], list(self.plan_file(follow)["contentHashes"])), (tip, ["src/a.py"]))
+
+
+@mock.patch.object(finalize.planning, "os", WINDOWS)
+class TestWindowsPaths(unittest.TestCase):
+    """Paths are compared with the ones git prints, which use `/` on Windows too."""
+
+    def test_scope_prefixes(self):
+        self.assertEqual(finalize.planning.scope_prefixes("src/app/,src\\lib\\,C:\\repo\\docs,.", "C:\\repo", "--paths"),
+                         ["src/app/", "src/lib/", "docs", ""])
+        with self.assertRaises(finalize.planning.PlanError):
+            finalize.planning.scope_prefixes("..\\other", "C:\\repo", "--paths")
+
+    def test_own_files(self):
+        settings = {"stateFile": ".claude/review-all/state.json", "historyFile": ".claude/review-all/history.jsonl",
+                    "snoozeFile": ".claude/review-all/snooze.json", "checkpointDir": ".claude/review-all/checkpoints",
+                    "gateVerdictFile": ".claude/review-all/gate-verdict.json", "outputDir": ".claude/reports"}
+        _, own = finalize.planning.output_locations(settings, "C:\\repo", "C:\\repo", "C:\\repo\\.claude\\review-all.json")
+        self.assertEqual(own["dirs"], [".claude/review-all/checkpoints/", ".claude/reports/"])
+        self.assertEqual(own["files"], [".claude/review-all/state.json", ".claude/review-all/history.jsonl",
+                                        ".claude/review-all/snooze.json", ".claude/review-all/gate-verdict.json",
+                                        ".claude/review-all.json"])
 
 
 if __name__ == "__main__":

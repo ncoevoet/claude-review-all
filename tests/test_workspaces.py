@@ -5,6 +5,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+from run_case import WINDOWS
+
+import workspaces
 
 SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "skills", "review-all", "scripts")
 SCRIPT = os.path.join(SCRIPTS, "workspaces.py")
@@ -92,6 +97,12 @@ class TestWorkspaces(unittest.TestCase):
         p = subprocess.run([sys.executable, SCRIPT, "--root", "/nonexistent-x", "--files", "-"],
                            input="", capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
+
+    @mock.patch.object(workspaces, "os", WINDOWS)
+    def test_windows_workspace_is_spelled_as_git_spells_it(self):
+        resolver = workspaces.Workspaces("C:\\repo")
+        resolver._toolchains["C:\\repo\\apps\\web"] = {"ecosystem": "js", "test": "vitest"}
+        self.assertEqual(resolver.owner("apps/web/src"), "apps/web")
 
 
 if __name__ == "__main__":
