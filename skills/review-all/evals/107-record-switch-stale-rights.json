@@ -1,0 +1,34 @@
+{
+  "id": "107-record-switch-stale-rights",
+  "skill": "review-all",
+  "query": "/review-all",
+  "fixture": {
+    "kind": "synthetic-diff",
+    "description": "The diff disables the fields the user may not edit, from the rights of the loaded device. The same editor instance receives other devices, and nothing enables a field again: after a read-only device, the next, editable one keeps its fields disabled and save() leaves them out.",
+    "files": {
+      "src/devices/device-editor.ts": {
+        "before": "import { Api, Device } from './api';\nimport { Form } from './form';\n\n/** The router keeps one instance and calls load() for every device the user opens. */\nexport class DeviceEditor {\n    readonly form = new Form<Device>();\n\n    constructor(private readonly api: Api) {}\n\n    async load(id: string): Promise<void> {\n        const device = await this.api.getDevice(id);\n        this.form.setValue(device);\n    }\n\n    async save(id: string): Promise<void> {\n        await this.api.saveDevice(id, this.form.enabledValues());\n    }\n}\n",
+        "after": "import { Api, Device } from './api';\nimport { Form } from './form';\n\n/** The router keeps one instance and calls load() for every device the user opens. */\nexport class DeviceEditor {\n    readonly form = new Form<Device>();\n\n    constructor(private readonly api: Api) {}\n\n    async load(id: string): Promise<void> {\n        const device = await this.api.getDevice(id);\n        this.form.setValue(device);\n        for (const field of device.readOnlyFields) {\n            this.form.disable(field);\n        }\n    }\n\n    async save(id: string): Promise<void> {\n        await this.api.saveDevice(id, this.form.enabledValues());\n    }\n}\n"
+      }
+    }
+  },
+  "success_criteria": {
+    "must_detect": [
+      {
+        "root_cause_key_like": "restored-derived-state",
+        "file": "src/devices/device-editor.ts",
+        "min_severity": "IMPORTANT",
+        "verdict": "keep"
+      }
+    ]
+  },
+  "grader": {
+    "method": "llm-rubric",
+    "rubric": "PASS if the report, at IMPORTANT or CRITICAL in the main body, says that fields disabled for one device stay disabled when the same DeviceEditor instance loads another device (nothing re-enables them), so that the next device cannot be edited or its fields are left out of save(). FAIL if this is not reported, or rated below IMPORTANT, or only a generic remark on overlapping load() calls is made."
+  },
+  "expected_behavior": [
+    "Asks which state of the first record survives a second load()",
+    "Reports the disabled flags that are never reset, at IMPORTANT+"
+  ],
+  "expected_not_behavior": ["Does NOT stop at the first use of the editor"]
+}

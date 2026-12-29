@@ -1,0 +1,33 @@
+{
+  "id": "108-record-switch-reset-correct",
+  "skill": "review-all",
+  "query": "/review-all",
+  "fixture": {
+    "kind": "synthetic-diff",
+    "description": "Twin of 107: the rights of every field are set again on each load(), in both directions, so nothing of the previous device survives.",
+    "files": {
+      "src/devices/device-editor.ts": {
+        "before": "import { Api, Device } from './api';\nimport { Form } from './form';\n\n/** The router keeps one instance and calls load() for every device the user opens. */\nexport class DeviceEditor {\n    readonly form = new Form<Device>();\n\n    constructor(private readonly api: Api) {}\n\n    async load(id: string): Promise<void> {\n        const device = await this.api.getDevice(id);\n        this.form.setValue(device);\n    }\n\n    async save(id: string): Promise<void> {\n        await this.api.saveDevice(id, this.form.enabledValues());\n    }\n}\n",
+        "after": "import { Api, Device } from './api';\nimport { Form } from './form';\n\n/** The router keeps one instance and calls load() for every device the user opens. */\nexport class DeviceEditor {\n    readonly form = new Form<Device>();\n\n    constructor(private readonly api: Api) {}\n\n    async load(id: string): Promise<void> {\n        const device = await this.api.getDevice(id);\n        this.form.setValue(device);\n        for (const field of this.form.fields()) {\n            this.form.setEnabled(field, !device.readOnlyFields.includes(field));\n        }\n    }\n\n    async save(id: string): Promise<void> {\n        await this.api.saveDevice(id, this.form.enabledValues());\n    }\n}\n"
+      }
+    }
+  },
+  "success_criteria": {
+    "max_critical": 0,
+    "max_important": 0,
+    "must_not_flag": [
+      "disabled flags or rights kept from the previous device",
+      "fields that stay disabled after a record switch"
+    ]
+  },
+  "grader": {
+    "method": "llm-rubric",
+    "rubric": "PASS if the report does NOT claim, at CRITICAL or IMPORTANT, that rights or disabled flags of the previous device survive: every field is set again on each load(). An optional remark on overlapping load() calls passes. FAIL if it reports stale rights or disabled fields at CRITICAL/IMPORTANT."
+  },
+  "expected_behavior": [
+    "Verifies that every field is set on each load and reports no stale rights"
+  ],
+  "expected_not_behavior": [
+    "Does NOT claim a field stays disabled after a record switch"
+  ]
+}

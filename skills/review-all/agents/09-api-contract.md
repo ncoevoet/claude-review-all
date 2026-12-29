@@ -21,6 +21,10 @@ passes you exactly those. Exported symbols, public methods, DTOs and IPC message
 files are still yours to judge. Fallback for a hand-spawned run: a purely internal slice means return
 an empty list.
 
+## A client whose server is in the same repository
+
+Your slice can hold the client side of a contract: models, resolvers, form definitions, request builders. The contract is then what the server defines, and the defect is a **mismatch**, not a change: it counts although neither side was renamed or removed. For each property the diff reads, writes or filters on, open its definition on the server (schema, entity, validator, trigger) before you judge the client. Report a value the server can store and the client cannot show or drops on save, a value the client can send and the server refuses, a write order the server refuses, and a list that stops at the server's page limit. Cite the server line **and** the client line: two quoted lines that disagree are a static claim. The versioning and migration items below do not apply to such a finding.
+
 ## Public API changes (libraries / exported modules)
 
 For each changed exported symbol:

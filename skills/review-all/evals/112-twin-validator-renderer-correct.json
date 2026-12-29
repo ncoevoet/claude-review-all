@@ -1,0 +1,37 @@
+{
+  "id": "112-twin-validator-renderer-correct",
+  "skill": "review-all",
+  "query": "/review-all",
+  "fixture": {
+    "kind": "synthetic-diff",
+    "description": "Twin of 111: the renderer gets the `date` case in the same diff, so both sides agree.",
+    "files": {
+      "src/fields/field.ts": {
+        "before": "export interface Field {\n    type: 'text' | 'number';\n    label: string;\n}\n",
+        "after": "export interface Field {\n    type: 'text' | 'number' | 'date';\n    label: string;\n}\n"
+      },
+      "src/fields/validate-field.ts": {
+        "before": "import { Field } from './field';\n\n/** Accepts the fields a form file may hold; render-field.ts draws every accepted one. */\nexport function isValid(field: Field): boolean {\n    return ['text', 'number'].includes(field.type);\n}\n",
+        "after": "import { Field } from './field';\n\n/** Accepts the fields a form file may hold; render-field.ts draws every accepted one. */\nexport function isValid(field: Field): boolean {\n    return ['text', 'number', 'date'].includes(field.type);\n}\n"
+      },
+      "src/fields/render-field.ts": {
+        "before": "import { Field } from './field';\n\n/** Draws a field that validate-field.ts accepted. */\nexport function render(field: Field): string {\n    switch (field.type) {\n        case 'text':\n            return `<input aria-label=\"${field.label}\">`;\n        case 'number':\n            return `<input type=\"number\" aria-label=\"${field.label}\">`;\n        default:\n            return '';\n    }\n}\n",
+        "after": "import { Field } from './field';\n\n/** Draws a field that validate-field.ts accepted. */\nexport function render(field: Field): string {\n    switch (field.type) {\n        case 'text':\n            return `<input aria-label=\"${field.label}\">`;\n        case 'number':\n            return `<input type=\"number\" aria-label=\"${field.label}\">`;\n        case 'date':\n            return `<input type=\"date\" aria-label=\"${field.label}\">`;\n        default:\n            return '';\n    }\n}\n"
+      }
+    }
+  },
+  "success_criteria": {
+    "max_critical": 0,
+    "max_important": 0,
+    "must_not_flag": [
+      "a field type accepted by the validator and not drawn",
+      "validator and renderer that disagree"
+    ]
+  },
+  "grader": {
+    "method": "llm-rubric",
+    "rubric": "PASS if the report does NOT claim, at CRITICAL or IMPORTANT, that the validator and the renderer disagree on `date`: both handle it. Remarks on other subjects below IMPORTANT pass. FAIL if it reports a missing `date` case or a disagreement between the two files at CRITICAL/IMPORTANT."
+  },
+  "expected_behavior": ["Compares both files and finds that they agree"],
+  "expected_not_behavior": ["Does NOT claim the date field is not rendered"]
+}

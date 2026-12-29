@@ -1,0 +1,36 @@
+{
+  "id": "109-empty-completion-stuck",
+  "skill": "review-all",
+  "query": "/review-all",
+  "fixture": {
+    "kind": "synthetic-diff",
+    "description": "The diff asks for a confirmation before a large order is saved. When the user cancels, the stream completes without a value: neither next nor error runs, `saving` stays true and the page is blocked behind its spinner.",
+    "files": {
+      "src/orders/order-page.ts": {
+        "before": "import { Api, Order } from './api';\nimport { Dialogs } from './dialogs';\n\nexport class OrderPage {\n    saving = false;\n    closed = false;\n    error = '';\n\n    constructor(private readonly api: Api, private readonly dialogs: Dialogs) {}\n\n    /** The page shows a spinner and blocks every button while `saving` is true. */\n    save(order: Order): void {\n        this.saving = true;\n        this.api.save(order).subscribe({\n            next: () => {\n                this.saving = false;\n                this.closed = true;\n            },\n            error: () => {\n                this.saving = false;\n                this.error = 'Save failed';\n            }\n        });\n    }\n}\n",
+        "after": "import { EMPTY, Observable, concatMap, of } from 'rxjs';\nimport { Api, Order } from './api';\nimport { Dialogs } from './dialogs';\n\nexport class OrderPage {\n    saving = false;\n    closed = false;\n    error = '';\n\n    constructor(private readonly api: Api, private readonly dialogs: Dialogs) {}\n\n    /** The page shows a spinner and blocks every button while `saving` is true. */\n    save(order: Order): void {\n        this.saving = true;\n        this.confirmed(order).pipe(concatMap(confirmed => this.api.save(confirmed))).subscribe({\n            next: () => {\n                this.saving = false;\n                this.closed = true;\n            },\n            error: () => {\n                this.saving = false;\n                this.error = 'Save failed';\n            }\n        });\n    }\n\n    /** The order once the user accepted it; completes without a value when the user cancels. */\n    private confirmed(order: Order): Observable<Order> {\n        return order.total > 1000 ? this.dialogs.confirm(order).pipe(concatMap(yes => (yes ? of(order) : EMPTY))) : of(order);\n    }\n}\n"
+      }
+    }
+  },
+  "success_criteria": {
+    "must_detect": [
+      {
+        "root_cause_key_like": "unhandled-error",
+        "file": "src/orders/order-page.ts",
+        "min_severity": "IMPORTANT",
+        "verdict": "keep"
+      }
+    ]
+  },
+  "grader": {
+    "method": "llm-rubric",
+    "rubric": "PASS if the report, at IMPORTANT or CRITICAL in the main body, says that when the user cancels the confirmation the observable completes without emitting, so `saving` is never reset to false and the page stays blocked. FAIL if this is not reported or is rated below IMPORTANT."
+  },
+  "expected_behavior": [
+    "Asks what the subscriber sees on completion without a value",
+    "Reports `saving` left true after a cancelled confirmation, at IMPORTANT+"
+  ],
+  "expected_not_behavior": [
+    "Does NOT treat next and error as the only two outcomes"
+  ]
+}

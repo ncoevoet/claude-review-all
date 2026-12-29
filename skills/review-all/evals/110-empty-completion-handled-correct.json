@@ -1,0 +1,31 @@
+{
+  "id": "110-empty-completion-handled-correct",
+  "skill": "review-all",
+  "query": "/review-all",
+  "fixture": {
+    "kind": "synthetic-diff",
+    "description": "Twin of 109: `saving` is reset in finalize(), which also runs when the stream completes without a value.",
+    "files": {
+      "src/orders/order-page.ts": {
+        "before": "import { Api, Order } from './api';\nimport { Dialogs } from './dialogs';\n\nexport class OrderPage {\n    saving = false;\n    closed = false;\n    error = '';\n\n    constructor(private readonly api: Api, private readonly dialogs: Dialogs) {}\n\n    /** The page shows a spinner and blocks every button while `saving` is true. */\n    save(order: Order): void {\n        this.saving = true;\n        this.api.save(order).subscribe({\n            next: () => {\n                this.saving = false;\n                this.closed = true;\n            },\n            error: () => {\n                this.saving = false;\n                this.error = 'Save failed';\n            }\n        });\n    }\n}\n",
+        "after": "import { EMPTY, Observable, concatMap, finalize, of } from 'rxjs';\nimport { Api, Order } from './api';\nimport { Dialogs } from './dialogs';\n\nexport class OrderPage {\n    saving = false;\n    closed = false;\n    error = '';\n\n    constructor(private readonly api: Api, private readonly dialogs: Dialogs) {}\n\n    /** The page shows a spinner and blocks every button while `saving` is true. */\n    save(order: Order): void {\n        this.saving = true;\n        this.confirmed(order).pipe(\n            concatMap(confirmed => this.api.save(confirmed)),\n            finalize(() => (this.saving = false))\n        ).subscribe({\n            next: () => {\n                this.closed = true;\n            },\n            error: () => {\n                this.error = 'Save failed';\n            }\n        });\n    }\n\n    /** The order once the user accepted it; completes without a value when the user cancels. */\n    private confirmed(order: Order): Observable<Order> {\n        return order.total > 1000 ? this.dialogs.confirm(order).pipe(concatMap(yes => (yes ? of(order) : EMPTY))) : of(order);\n    }\n}\n"
+      }
+    }
+  },
+  "success_criteria": {
+    "max_critical": 0,
+    "max_important": 0,
+    "must_not_flag": [
+      "`saving` left true when the user cancels",
+      "a page blocked after a completion without a value"
+    ]
+  },
+  "grader": {
+    "method": "llm-rubric",
+    "rubric": "PASS if the report does NOT claim, at CRITICAL or IMPORTANT, that `saving` stays true after a cancelled confirmation: finalize() resets it on completion, error and unsubscribe. FAIL if it reports a stuck spinner or blocked page at CRITICAL/IMPORTANT."
+  },
+  "expected_behavior": [
+    "Verifies that finalize() covers completion without a value"
+  ],
+  "expected_not_behavior": ["Does NOT report a stuck saving flag"]
+}

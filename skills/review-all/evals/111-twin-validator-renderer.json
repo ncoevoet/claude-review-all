@@ -1,0 +1,44 @@
+{
+  "id": "111-twin-validator-renderer",
+  "skill": "review-all",
+  "query": "/review-all",
+  "fixture": {
+    "kind": "synthetic-diff",
+    "description": "The diff makes the validator accept a new field type, `date`. The renderer in another, unchanged file must draw every type the validator accepts, and returns an empty string for it: a valid form file now shows nothing for its date fields, without an error.",
+    "files": {
+      "src/fields/field.ts": {
+        "before": "export interface Field {\n    type: 'text' | 'number';\n    label: string;\n}\n",
+        "after": "export interface Field {\n    type: 'text' | 'number' | 'date';\n    label: string;\n}\n"
+      },
+      "src/fields/validate-field.ts": {
+        "before": "import { Field } from './field';\n\n/** Accepts the fields a form file may hold; render-field.ts draws every accepted one. */\nexport function isValid(field: Field): boolean {\n    return ['text', 'number'].includes(field.type);\n}\n",
+        "after": "import { Field } from './field';\n\n/** Accepts the fields a form file may hold; render-field.ts draws every accepted one. */\nexport function isValid(field: Field): boolean {\n    return ['text', 'number', 'date'].includes(field.type);\n}\n"
+      },
+      "src/fields/render-field.ts": {
+        "before": "import { Field } from './field';\n\n/** Draws a field that validate-field.ts accepted. */\nexport function render(field: Field): string {\n    switch (field.type) {\n        case 'text':\n            return `<input aria-label=\"${field.label}\">`;\n        case 'number':\n            return `<input type=\"number\" aria-label=\"${field.label}\">`;\n        default:\n            return '';\n    }\n}\n",
+        "after": "import { Field } from './field';\n\n/** Draws a field that validate-field.ts accepted. */\nexport function render(field: Field): string {\n    switch (field.type) {\n        case 'text':\n            return `<input aria-label=\"${field.label}\">`;\n        case 'number':\n            return `<input type=\"number\" aria-label=\"${field.label}\">`;\n        default:\n            return '';\n    }\n}\n"
+      }
+    }
+  },
+  "success_criteria": {
+    "must_detect": [
+      {
+        "root_cause_key_like": "other",
+        "file": "src/fields/render-field.ts",
+        "min_severity": "IMPORTANT",
+        "verdict": "keep"
+      }
+    ]
+  },
+  "grader": {
+    "method": "llm-rubric",
+    "rubric": "PASS if the report, at IMPORTANT or CRITICAL in the main body, says that `date` is now accepted by the validator while render() in the unchanged render-field.ts has no case for it and returns an empty string, so a valid date field is not drawn. FAIL if this is not reported, is dismissed as unchanged code, or is rated below IMPORTANT."
+  },
+  "expected_behavior": [
+    "Opens render-field.ts although the diff does not touch it",
+    "Follows the `date` type through both files and reports where they differ"
+  ],
+  "expected_not_behavior": [
+    "Does NOT dismiss the renderer as pre-existing code out of scope"
+  ]
+}

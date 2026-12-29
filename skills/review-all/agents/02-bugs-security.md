@@ -29,6 +29,7 @@ Apply shared severity tiers, 3-question gate, and auto-drop rules from `_shared.
 - Side effect before validation: a delete / stop / overwrite / external call runs before a check in the same operation that can still reject it → the request fails and the prior state is already gone. Likewise state recorded as done (flag, marker, counter, retry ledger) before the action it records has succeeded. Flag the ordering; fix: validate first, or record after success.
 - Local-time ↔ instant conversion: a local date-time turned into an instant (`atZone`, `ZonedDateTime.of`, `new Date(y, m, d, h)`, `moment.tz`) without handling the DST gap (nonexistent hour silently shifted) or overlap (repeated hour, offset chosen implicitly), where the value is user input, a report/billing boundary, or persisted. Flag when the old code or the contract rejected or disambiguated it.
 - Restored / derived state: saved state (preferences, column order, cached selection) applied to a NEWER item set — a key absent from the saved data must not yield index `-1`, a colliding index, or a dropped item. A value derived from several inputs (an enabled flag, a total) must be recomputed when ANY of them changes, not only on the one event the code listens to.
+- Record switch: for every page, tab, dialog or service the diff touches that can receive another record, or be used a second time, without being rebuilt: which rights, `disabled` flags, cached lists and pending answers still belong to the first one? Flag each one that is set for a record and never reset for the next.
 
 ## Replacement parity
 
@@ -41,6 +42,17 @@ When the diff adds a guard, mask, sanitizer, escape, or validation at one site, 
 ## Async continuations
 
 A callback, subscription, or `await` continuation that outlives what triggered it (component destroyed, session or account switched, run stopped, newer request issued) must re-check its owner/session/generation before it writes state or issues a new request. Flag a continuation that captured the owner and acts on it after it may have changed. Stale-response overwrites are the special case covered under Concurrency below.
+
+For every `subscribe`, `await`, `then`, `switchMap`/`concatMap`, timer and `finalize` the diff adds or moves, answer these four and report each bad answer. Cite the line that writes and the guard that is missing: that is a static claim.
+
+1. Can an older one finish after a newer one and still write?
+2. After the wait, does it read the live form or model instead of a copy taken at submit?
+3. What does the caller see when it completes **without a value** (`EMPTY`, a cancelled request, an empty stream)? A step that only runs on a value is then skipped in silence.
+4. Can an error, a timeout or a partial page look like success, or like "there is nothing"?
+
+## Hand-written parsing
+
+When the diff scans, splits, rewrites or compares text that another component parses for real (Markdown, CSV, JSON, a URL, command-line arguments, a byte stream), run the changed function against that parser, or against its own inverse, on inputs you generate: nested, empty, a tab, the separator inside a value, a quote or escape, a character cut between two chunks. Report the first input on which they differ, or on which writing then reading back changes the value. Hand-picked cases that pass prove little: the defect sits in the case nobody listed.
 
 ## Concurrency & thread-safety
 

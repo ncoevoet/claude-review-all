@@ -27,6 +27,7 @@ Apply shared severity tiers, 3-question gate, and auto-drop rules from `_shared.
 - If a config key changed: verify all readers use the new key
 - If a dependency's **major** version changed in a manifest (`package.json`, `pom.xml`, `pyproject.toml`, `go.mod`, `Cargo.toml`): read its changelog or migration notes when available, and grep the repo's consumers of the APIs that major removed, renamed, or changed in meaning. Lockfiles are excluded from review — the manifest line is the only signal.
 - If a removed package or module is still named by a build/config file (builder, plugin, script entry), flag the dangling reference
+- **Twins**: when the diff changes, or adds, one side of a pair that must agree (play / generate, validator / renderer, single / bulk action, button / keyboard shortcut, source / bundled or generated file, template / the selector or driver that reads it, code / the guide or tool description that announces it), open the other side, follow one input through both, and report the input on which they differ. The other side may be unchanged, in a file the diff does not touch: it is in scope (see `_shared.md` → incomplete-fix escape).
 
 ## Dead Code Detection
 

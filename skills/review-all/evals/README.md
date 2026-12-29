@@ -113,6 +113,12 @@ A labeled scenario suite that probes whether the orchestrator catches what it sh
 | `104-side-effect-before-validation` | recall (ordering) | Update handler destroys the existing resource before validating the new config, which can still throw; the resource is lost. |
 | `105-dst-nonexistent-local-time` | recall (time handling) | STRICT parse then atZone silently shifts a nonexistent spring-forward local time instead of rejecting it as documented. |
 | `106-test-mutates-shared-state-no-restore` | recall (test quality) | A new test sets global config and never restores it, and asserts only something already true; must report the leak (DEBT+) and credit the weak assertion. |
+| `107-record-switch-stale-rights` | recall (record switch) | Fields disabled for one device are never enabled again when the same editor instance loads the next one; must be reported at IMPORTANT+. |
+| `108-record-switch-reset-correct` | precision (guards 107) | Twin of 107 that sets every field on each load; must not report stale rights at 🔴/🟠. |
+| `109-empty-completion-stuck` | recall (completion without a value) | A cancelled confirmation completes the stream without a value, so `saving` stays true and the page is blocked; must be reported at IMPORTANT+. |
+| `110-empty-completion-handled-correct` | precision (guards 109) | Twin of 109 that resets the flag in `finalize()`; must not report a stuck page at 🔴/🟠. |
+| `111-twin-validator-renderer` | recall (twins) | The validator accepts a new field type that the unchanged renderer, in a file outside the diff, draws as an empty string; must be reported at IMPORTANT+. |
+| `112-twin-validator-renderer-correct` | precision (guards 111) | Twin of 111 with the renderer case added in the same diff; must not report a disagreement at 🔴/🟠. |
 
 > **What the A/B of these cases established (v0.8.0, N=3, both arms).**
 >
