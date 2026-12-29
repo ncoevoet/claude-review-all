@@ -486,7 +486,7 @@ class TestHistoryAndFollowUp(RunCase):
         # the nearest folder of the main checkout wins over its root, and the worktree's own files over both
         self.write("apps/web/.claude/review-all.json", json.dumps({"skipAgents": ["07-performance"]}))
         report = self.plan("--", "HEAD", cwd=start)
-        self.assertEqual(report["config"], os.path.join(self.repo, "apps/web/.claude/review-all.json"))
+        self.assertEqual(report["config"], os.path.join(self.repo, "apps", "web", ".claude/review-all.json"))
         self.write(".claude/review-all.json", "{}", root=linked)
         self.write("REVIEW.md", "own rules\n", root=linked)
         report = self.plan("--", "HEAD", cwd=start)
@@ -517,8 +517,9 @@ class TestHistoryAndFollowUp(RunCase):
         report, _ = self.review(a02=[finding(path="src/app/a.py")])
         for prompt in ("spawn/02-bugs-security.md", "spawn/verify-02-bugs-security.md"):
             with self.subTest(prompt):
-                text = self.plan_file(report, prompt)
-                self.assertIn("".join(f"- {self.repo}/{name}\n" for name in (
+                text = self.plan_file(report, prompt).replace("\\", "/")
+                repo = self.repo.replace("\\", "/")
+                self.assertIn("".join(f"- {repo}/{name}\n" for name in (
                     "CLAUDE.md", "src/CLAUDE.md", "src/.claude/CLAUDE.md", "src/CLAUDE.local.md",
                     "src/.claude/rules/web/r.md")), text)
                 self.assertNotIn("lib/CLAUDE.md", text)
