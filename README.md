@@ -35,6 +35,7 @@ Requires Claude Code, `git`, `bash`, `python3`. Without `python3` an interactive
 | _file paths_, `--paths a,b`, `--exclude x,y` | Narrow the diff to / away from these paths |
 | `gate` / `--ci` | Headless mode: JSON verdict and exit code, no menu (see [Gate mode](#gate-mode-ci)) |
 | `gate --fix [target]` | Same verdict, but the blocking findings are fixed first and the edits reviewed (see [Fixing](#fixing-gate---fix)) |
+| `gate --full [target]` | Every axis, when `gateAgents` limits the gate to some (see [Delta gate and full review](#delta-gate-and-full-review)) |
 
 ```
 /review-all
@@ -42,6 +43,7 @@ Requires Claude Code, `git`, `bash`, `python3`. Without `python3` an interactive
 /review-all vs main --exclude apps/legacy
 /review-all gate --severity important
 /review-all gate --fix since origin/main
+/review-all gate --fix --full vs origin/main
 ```
 
 ## How it works
@@ -70,7 +72,8 @@ Findings you dismiss (`wontfix`), snooze, or that the verifier rejected are stor
 `/review-all gate` runs the same review but replaces the report and menu with `.claude/review-all/gate-verdict.json`. The script that writes it exits `0` for pass, `1` for blocked, `2` for malformed input. That is not the exit code of `claude -p`, which ends with `0` on a blocked gate too: a CI step has to read `pass` from the file, and should delete the file before the run.
 
 ```json
-{ "pass": false, "severityFloor": "critical", "partial": false, "unreviewed": [], "action": "fix", "blockingCount": 1,
+{ "pass": false, "severityFloor": "critical", "partial": false, "unreviewed": [], "scope": "full",
+  "axes": ["01-standards", "02-bugs-security", "…"], "action": "fix", "blockingCount": 1,
   "blocking": [ {"id": "F3", "severity": "CRITICAL", "file": "src/x.ts", "line": 42, "title": "unguarded null deref",
                  "impact": "…", "fix": "…"} ] }
 ```
@@ -78,6 +81,19 @@ Findings you dismiss (`wontfix`), snooze, or that the verifier rejected are stor
 A blocked verdict is a fix request: each `blocking[]` entry carries the location, the impact and the suggested fix, and `action` says what to do next (`none`, `fix` or `rerun`).
 
 By default only 🔴 findings block; `--severity important` makes 🟠 block too, and `--severity debt` requests fixes for 🔴, 🟠 and 🟡. A caller that identifies the tree by its own fingerprint passes it as `--reviewed-sha <value>` and reads it back in the verdict. Appendix and `unverified` findings never block. The gate also fails, with `action: rerun`, when an agent did not return, or when a file of the target changed, or a tracked file joined it, while the review ran; `unreviewed` names the files. See `references/phase-gate.md`.
+
+### Delta gate and full review
+
+Reviewing every commit with ten axes costs more than it finds. Set `gateAgents` to the axes a commit needs, and give the whole branch one full review before its merge request:
+
+```json
+{ "gateAgents": ["02-bugs-security", "06-security-deep-dive", "08-test-quality", "09-api-contract"] }
+```
+
+- `gate` then runs those axes, each only when the diff holds files for it. `gate --full` runs all of them. A normal `/review-all` always does.
+- The verdict says what ran: `scope` is `gate` or `full`, `axes` lists them. A loop or a CI job that needs every axis passes `--full` or checks `scope`.
+- Without the key, a gate runs every axis. When none of the named axes has a file to review, all axes run.
+- A limited gate never marks an earlier finding as fixed: the axis that raised it may not have run.
 
 ### Fixing: `gate --fix`
 
@@ -111,7 +127,7 @@ The skill grew out of several years of daily use of Claude for code review on re
 
 ## How it's tested
 
-**Eval suite.** There are 106 labeled cases in `skills/review-all/evals/`: 50 TypeScript, 24 Java, 11 Python, 11 JavaScript, 5 Go, 4 Rust, 1 generated large diff. Each case is counted once, by the language of most of its fixture files. Four of them also ship a SQL migration. Most are recall cases, where a planted bug (race, leak, injection, N+1, broken contract…) must be reported. The rest are precision cases, where correct code that looks suspicious must not be flagged. Some cases cover gate mode, the rules cache, `REVIEW.md`, a toolchain whose tests really fail, and dismissal state that carries across runs.
+**Eval suite.** There are 112 labeled cases in `skills/review-all/evals/`: 56 TypeScript, 24 Java, 11 Python, 11 JavaScript, 5 Go, 4 Rust, 1 generated large diff. Each case is counted once, by the language of most of its fixture files. Four of them also ship a SQL migration. Most are recall cases, where a planted bug (race, leak, injection, N+1, broken contract…) must be reported. The rest are precision cases, where correct code that looks suspicious must not be flagged. Some cases cover gate mode, the rules cache, `REVIEW.md`, a toolchain whose tests really fail, and dismissal state that carries across runs.
 
 **Runner.** `scripts/run-evals-headless.sh` builds each fixture into a throwaway git repo and runs `/review-all` there with `claude -p`. A second LLM call then grades the report against the case's rubric. `eval-scorecard.py` adds up recall, precision and F1. Runs use `REVIEW_ALL_EVAL_RUNS=3` or more and compare pass rates, because a single run is noisy. `REVIEW_ALL_EVAL_MODEL` pins the model so two runs can be compared. `REVIEW_ALL_EVAL_KEEP_DIR=/tmp/keep` keeps each run's report, judge output and `CONFIG.txt` under `/tmp/keep/<case-id>/`; it refuses a case directory that is not empty. `scripts/replicate-divergence.py /tmp/keep/<case-id> [more dirs…]` then prints a per-run judge and tally table and a finding-cluster by run matrix, with the `DIVERGENT` rows flagged. The idea, that variance between replicates is the signal, comes from google-research/harness2. `scripts/spawn-audit.py <session.jsonl>` reads a session's subagent transcripts and prints the model and reasoning effort each spawn actually ran at. Use it to check the spawn contract on a live run instead of trusting the docs.
 
@@ -122,7 +138,7 @@ The skill grew out of several years of daily use of Claude for code review on re
 **Known limits.**
 - The grader is an LLM.
 - At N=3, a 2/3 result cannot be told apart from 3/3. Cases `01` and `02` vary too much on identical code to use for A/B.
-- Some features shipped **unmeasured**: per-agent diff ordering, remembering verifier rejections, the v0.10.2 observation rule, and everything in v0.13.0 and v0.14.0. [`evals/README.md`](skills/review-all/evals/README.md) and the release commits say which, and why.
+- Some features shipped **unmeasured**: per-agent diff ordering, remembering verifier rejections, the v0.10.2 observation rule, and everything in v0.13.0 and v0.14.0. v0.15.0 was replayed on past merge requests, but its own cases `107` to `112` were not run. [`evals/README.md`](skills/review-all/evals/README.md) and the release commits say which, and why.
 - Savings from skipping work (fewer agent or verifier calls) do not show up in the report, so a report-grading harness cannot measure them.
 
 **CI without an API key** (`bash tests/run.sh`, on every push):
@@ -182,10 +198,10 @@ A `REVIEW.md` at the repo root changes what gets flagged, and at what severity. 
 
 ## Configuration
 
-`.claude/review-all.json` is optional, and every key has a default. `/review-all init` walks you through creating it.
+`.claude/review-all.json` is optional, and every key has a default. A linked git worktree without its own `REVIEW.md` or `review-all.json` uses the one of the main checkout when git does not track it there. `/review-all init` walks you through creating it.
 
 ```json
-{ "verifierModel": "haiku", "verifierVotes": 1, "verifierEffort": "high", "agentEffort": {}, "skipAgents": [], "extraAgents": [],
+{ "verifierModel": "haiku", "verifierVotes": 1, "verifierEffort": "high", "agentEffort": {}, "skipAgents": [], "gateAgents": [], "extraAgents": [],
   "quotaDebt": 5, "quotaSuggested": 3, "suggestedGlobalCap": 10, "maxFileDiffBytes": 160000 }
 ```
 

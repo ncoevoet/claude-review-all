@@ -10,7 +10,7 @@ Normal `/review-all` is interactive by design — Phase 4's menu is a *mandatory
 
 ## Flow
 
-1. **Delete the verdict file of an earlier run** (`gateVerdictFile`), so that a run which stops half-way cannot be read as that earlier pass. **Phases 0.0 → 2.75 then run exactly as in a normal review.** Discovery, deterministic gates (Phase 1), optional runtime probe (1.5), parallel heuristic agents (Phase 2), dedupe + batch verification (Phase 2.5), and the completion gate (Phase 2.75). No behavioural change — gate mode reuses all of it. Honor every config key (`verifierModel`, `skipAgents`, timeouts, etc.).
+1. **Delete the verdict file of an earlier run** (`gateVerdictFile`), so that a run which stops half-way cannot be read as that earlier pass. **Phases 0.0 → 2.75 then run exactly as in a normal review.** Discovery, deterministic gates (Phase 1), optional runtime probe (1.5), parallel heuristic agents (Phase 2), dedupe + batch verification (Phase 2.5), and the completion gate (Phase 2.75). No behavioural change — gate mode reuses all of it. Honor every config key (`verifierModel`, `skipAgents`, timeouts, etc.). **Axes:** pass `--gate` to `plan.py`, which limits the run to the axes of `gateAgents` when the config sets that key; with the `--full` argument, leave `--gate` out and every axis runs. `axisScope` in the printed plan says which it was. A `--follow-up` run keeps the scope of the run it follows, with or without the flag. A run limited by `gateAgents` closes no earlier finding as `fixed` or `stale`: the axis that raised it may not have run.
 2. **Resolve the severity floor.** `--severity <floor>` argument if given, else config key `gateSeverityFloor` (default `critical`). See `config-keys.md`.
 3. **The gateable finding set is `<runDir>/export.json`**, written by `finalize.py close`; never assemble it by hand. It holds only the **main-report KEPT findings** — verdict `keep` AND Phase 2.5 score ≥ 75 — and, in a follow-up, the earlier ones not shown to be resolved. **Exclude the appendix** (score 50–74): a borderline, lower-confidence guess must never block a loop. **Exclude every `unverified` finding regardless of its score**: the verdict marks a runtime/data/rendering claim that nobody observed (`verifier.md` → *The `unverified` verdict*), and a score does not promote it out of that bucket. Gate mode is a blocking oracle — an unobserved claim cannot carry that weight, and it is reported to humans in the 🔬 section instead. Each finding is reduced to the export shape:
    `{ "id", "severity", "file", "line", "root_cause_key", "title", "confidence", "impact", "fix" }`
@@ -21,12 +21,13 @@ Normal `/review-all` is interactive by design — Phase 4's menu is a *mandatory
    python3 scripts/gate-verdict.py --run-dir <runDir> --severity <floor>
    ```
    Add `--reviewed-sha <value>` only when the caller gave one, copied verbatim. A loop that identifies a tree by its own fingerprint (uncommitted work has no commit sha) passes it here and finds it back in `reviewedSha`; without it, `reviewedSha` is the reviewed HEAD, or `null` for a PR diff whose commit is not in the clone.
+   The verdict carries `scope` (`gate` when `gateAgents` limited the axes, else `full`; `null` on an empty target) and `axes`, the ones planned for the whole target. After `--fix` both are those of the first run: the follow-up reads the edits only.
    The script writes `gateVerdictFile` (default `.claude/review-all/gate-verdict.json`), prints the same JSON to stdout, and **exits 0 (pass) or 1 (blocked) or 2 (malformed, or `close` has not run since the last return)**. Exit 2 writes no verdict: never write one in its place.
    **Empty target** (`runDir: null`, exit 0): there is no run to judge, so give the script an empty list: `echo '[]' | python3 scripts/gate-verdict.py --severity <floor> --out <gateVerdictFile> --reviewed-sha <value or HEAD>`. A target that `plan.py` refuses (exit 2: a mistyped `--paths` or path, nothing but conflicted files) is not empty: report its message and stop without a verdict.
    A finding blocks when its severity rank ≥ the floor's (`critical` → 🔴 only; `important` → 🔴+🟠; …).
 6. **Terminate.** Print one human-readable summary line, then stop the turn:
-   - pass → `✅ review-all gate: PASS (floor=<floor>, 0 blocking, <N> findings reviewed)`
-   - blocked → `⛔ review-all gate: BLOCKED (floor=<floor>, <K> blocking) — see <gateVerdictFile>`
+   - pass → `✅ review-all gate: PASS (scope=<scope>, floor=<floor>, 0 blocking, <N> findings reviewed)`
+   - blocked → `⛔ review-all gate: BLOCKED (scope=<scope>, floor=<floor>, <K> blocking) — see <gateVerdictFile>`
    - `action: rerun` → `⛔ review-all gate: BLOCKED (partial coverage — review did not fully run)`, naming the `unreviewed` files when there are some
 
    When blocked, follow it with one line per `blocking[]` entry — the fix request: `F3 🟡 src/x.ts:42 — <title> → <fix>`.
@@ -77,6 +78,7 @@ Phase 2's per-axis checkpoints (`phase-2-agents.md` → *Checkpoint resume*) app
   "tool": "review-all", "mode": "gate",
   "generated_at": "<iso>", "severityFloor": "critical",
   "reviewedSha": "<sha>", "partial": false, "unreviewed": [],
+  "scope": "gate", "axes": ["02-bugs-security", "08-test-quality"],
   "pass": false, "action": "fix", "blockingCount": 1,
   "blocking": [
     {"id": "F3", "severity": "CRITICAL", "confidence": 85,

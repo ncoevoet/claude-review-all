@@ -17,7 +17,7 @@ source of the finding shape) via path import, since the filename's hyphen makes
 it non-importable by name.
 
 Output object (also written to --out):
-  { "pass", "action", "partial", "unreviewed", "severityFloor", "reviewedSha", "blockingCount",
+  { "pass", "action", "partial", "unreviewed", "scope", "axes", "severityFloor", "reviewedSha", "blockingCount",
     "blocking": [{id, severity, confidence, file, line, title,
                   root_cause_key, impact, fix}],
     "summary": {critical, important, debt, suggested, question},
@@ -30,7 +30,9 @@ nothing blocks: there is nothing to repair, the review has to run again).
 
 With `--run-dir` the run decides by itself whether its coverage was partial: returns
 that never came, or files edited after the reviewers read them (`unreviewed`). The
-verdict goes to the configured `gateVerdictFile` and carries the reviewed commit.
+verdict goes to the configured `gateVerdictFile` and carries the reviewed commit, the axes
+that ran (`axes`) and whether `gateAgents` limited them (`scope`: "gate", else "full").
+Without a run both are empty: null and [].
 
 Exit 0 = pass (nothing at/above floor). Exit 1 = blocked (>=1 blocking finding).
 Exit 2 = malformed input or bad arguments.
@@ -92,7 +94,7 @@ def _load_sibling_normalize():
         return _normalize, severities
 
 
-def build_verdict(findings, floor, reviewed_sha, ts, severities, partial=False, unreviewed=()):
+def build_verdict(findings, floor, reviewed_sha, ts, severities, partial=False, unreviewed=(), scope=None, axes=()):
     partial = partial or bool(unreviewed)
     floor = floor.upper()
     floor_rank = SEVERITY_RANK.get(floor, SEVERITY_RANK["CRITICAL"])
@@ -127,6 +129,8 @@ def build_verdict(findings, floor, reviewed_sha, ts, severities, partial=False, 
         "reviewedSha": reviewed_sha,
         "partial": partial,
         "unreviewed": list(unreviewed),
+        "scope": scope,
+        "axes": list(axes),
         "pass": len(blocking) == 0 and not partial,
         "action": "fix" if blocking else "rerun" if partial else "none",
         "blockingCount": len(blocking),
@@ -183,7 +187,8 @@ def main():
     head = result.get("head") or ""
     verdict = build_verdict(
         findings, args.severity, args.reviewed_sha or (None if head.startswith("diff-") else head) or None,
-        ts, severities, args.partial or result.get("partial", False), result.get("unreviewed", ()))
+        ts, severities, args.partial or result.get("partial", False), result.get("unreviewed", ()),
+        plan.get("axisScope"), plan.get("axes", ()))
 
     payload = json.dumps(verdict, indent=2)
     out = args.out or plan.get("gateVerdictFile")

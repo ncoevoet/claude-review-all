@@ -1,7 +1,7 @@
 ---
 name: review-all
 description: "Multi-agent code review for diffs (project-agnostic). Covers standards, bugs, security, DRY, smells, perf, tests, API contracts, a11y/i18n. Verifies each finding to eliminate false positives. Use for /review-all, pre-PR/pre-commit review, or auditing uncommitted/staged changes."
-argument-hint: "[gate [--fix] [--severity critical|important|debt]] [target] [--paths a,b] [--exclude x,y]"
+argument-hint: "[gate [--fix] [--full] [--severity critical|important|debt]] [target] [--paths a,b] [--exclude x,y]"
 effort: high
 allowed-tools: Bash(git diff:*) Bash(git log:*) Bash(git status:*) Bash(git show:*) Bash(git merge-base:*) Bash(git blame:*) Bash(gh pr diff:*) Bash(gh pr view:*) Bash(gh pr comment:*) Bash(gh issue create:*) Bash(lsof:*) Bash(timeout:*) Bash(bash:*) Bash(python3:*) Bash(mkdir:*) Read Glob Grep Write Edit AskUserQuestion
 ---
@@ -98,7 +98,7 @@ Downstream phases MUST consult `toolchain.available` before invoking a tool. Nev
 
 If `$ARGUMENTS == "init"` → load **`references/init-wizard.md`** and run that flow instead of a review. Exit after the wizard writes the config.
 
-If `$ARGUMENTS` begins with `gate` OR contains the `--ci` flag → **gate mode**: load **`references/phase-gate.md`** and follow it. Strip the `gate` keyword / `--ci` flag and the `--fix`, `--severity <floor>` / `--reviewed-sha <value>` flags (if present), then parse the REMAINDER as a normal target — so `gate`, `gate --staged`, `gate PR #42 --severity important`, `--ci vs main` all resolve their diff the usual way. Gate mode runs Phases 0–2.75 then emits a machine-readable verdict (`gate-verdict.json` + exit code) with **NO** Phase 3 report and **NO** Phase 4 menu. `--severity` overrides the `gateSeverityFloor` config key. With **`--fix`**, gate mode also applies the blocking findings, reviews the edits, and emits the verdict of the result (`phase-gate.md` → *`gate --fix`*); outside gate mode `--fix` is refused with that hint.
+If `$ARGUMENTS` begins with `gate` OR contains the `--ci` flag → **gate mode**: load **`references/phase-gate.md`** and follow it. Strip the `gate` keyword / `--ci` flag and the `--fix`, `--full`, `--severity <floor>` / `--reviewed-sha <value>` flags (if present), then parse the REMAINDER as a normal target — so `gate`, `gate --staged`, `gate PR #42 --severity important`, `--ci vs main` all resolve their diff the usual way. Gate mode runs Phases 0–2.75 then emits a machine-readable verdict (`gate-verdict.json` + exit code) with **NO** Phase 3 report and **NO** Phase 4 menu. `--severity` overrides the `gateSeverityFloor` config key. With **`--fix`**, gate mode also applies the blocking findings, reviews the edits, and emits the verdict of the result (`phase-gate.md` → *`gate --fix`*); outside gate mode `--fix` is refused with that hint. With the `gateAgents` config key set, gate mode runs those axes only, and **`--full`** runs all of them; without the key, and outside gate mode, every axis runs and `--full` changes nothing.
 
 Otherwise parse `$ARGUMENTS`.
 
@@ -132,7 +132,7 @@ Skip the prompt when ≤50 files OR only one workspace root is touched. Never au
 
 - `"Review full range (N commits, M files)"` — proceed with the merge-base diff as-is. **Default / Recommended**.
 - `"Last 5 commits only"` — re-resolve as `HEAD~5..HEAD`.
-- `"Since last review-all run"` — re-resolve as `<head>..HEAD` from the `head` of the last `historyFile` line, fall through to merge-base if there is none.
+- `"Since last review-all run"` — re-resolve as `<head>..HEAD` from the `head` of the last `historyFile` line whose `scope` is not `gate` (some axes never saw what came before such a gate), fall through to merge-base if there is none.
 - `"Uncommitted/staged only"` — re-resolve as `--untracked -- HEAD`.
 
 Skip this prompt when an explicit non-empty argument (`last N commits`, `vs <branch>`, `PR #N`, file paths, `--staged`, `--unstaged`) was passed — user already declared intent. Skip on the default branch with no commits ahead. The 20-commits / 200-files thresholds are configurable via `.claude/review-all.json` keys `scopePromptCommits` and `scopePromptFiles` (default 20 / 200; set to `0` to disable the prompt).
@@ -141,12 +141,13 @@ Default branch detection: try `git symbolic-ref refs/remotes/origin/HEAD` → fa
 
 ### Step 0.2 — Load Project Config & Cache
 
-If `.claude/review-all.json` exists, read it. Schema (jsonc — written as plain JSON; comments below are documentation only and must NOT appear in the actual file):
+Read the config when there is one: the nearest `.claude/review-all.json` from the invocation directory up to `repoRoot`. A linked worktree without one takes the same places of the main checkout (`stateRoot`), when the file is untracked there: git does not copy untracked files, and a tracked one belongs to the branch checked out there. `plan.py` applies the same rule and prints the file it used as `config`. Schema (jsonc — written as plain JSON; comments below are documentation only and must NOT appear in the actual file):
 ```jsonc
 {
   "devServerPorts": [4200, 5173, 3000, 8080],
   "extraAgents": [],
   "skipAgents": [],
+  "gateAgents": [],
   "extraFileClasses": {},
   "outputDir": ".claude/reports",
   "snoozeFile": ".claude/review-all/snooze.json",  // deprecated — legacy, migrated into stateFile
@@ -198,7 +199,7 @@ Two halves with different cache behavior:
 
 **Module rules** (never cached — always read fresh): module-level `CLAUDE.md` in directories of changed files. The set depends on the diff, so caching them under a diff-independent key would serve module X's rules to a review of module Y.
 
-**Review instructions — `REVIEW.md`** (never cached — always read fresh): if a `REVIEW.md` exists at the repository root, carry it VERBATIM into Phase 2 as the `<review_instructions>` block — `plan.py` does so by putting its path first in every agent and verifier prompt. Do NOT summarize or reword it in the brief, and do NOT expand `@`-imports (unlike `CLAUDE.md`, referenced files are not pulled in — whatever the repo owner wants enforced must be written in the file itself). It is deliberately excluded from the rules cache: the cache exists only to skip the LLM *extraction* pass over `CLAUDE.md`, and verbatim injection has no extraction cost — caching it would add a staleness surface and buy nothing. Absent file → omit the block entirely. Report it on the Phase 0 heartbeat (`REVIEW.md loaded (N lines)`, from `reviewMd`); when it exceeds 10 KB, add a one-line warning that every agent and verifier reads it and that it is worth trimming (soft guideline: ≤150 lines).
+**Review instructions — `REVIEW.md`** (never cached — always read fresh): if a `REVIEW.md` exists at the repository root (in a linked worktree without one: at the root of the main checkout, when git does not track it there), carry it VERBATIM into Phase 2 as the `<review_instructions>` block — `plan.py` does so by putting its path first in every agent and verifier prompt. Do NOT summarize or reword it in the brief, and do NOT expand `@`-imports (unlike `CLAUDE.md`, referenced files are not pulled in — whatever the repo owner wants enforced must be written in the file itself). It is deliberately excluded from the rules cache: the cache exists only to skip the LLM *extraction* pass over `CLAUDE.md`, and verbatim injection has no extraction cost — caching it would add a staleness surface and buy nothing. Absent file → omit the block entirely. Report it on the Phase 0 heartbeat (`REVIEW.md loaded (N lines)`, from `reviewMd`); when it exceeds 10 KB, add a one-line warning that every agent and verifier reads it and that it is worth trimming (soft guideline: ≤150 lines).
 
 ### Step 0.6 — Detect Test Patterns
 
@@ -222,7 +223,7 @@ This makes the skill portable across MCP namespaces and survives codegraph-serve
 One call turns the target into a run directory: which files are reviewed, in which workspaces, by which agents, with which prompt. It reads the config, `REVIEW.md` and the finding history itself.
 
 ```bash
-python3 scripts/plan.py [--paths a,b] [--exclude x,y] [--codegraph '<Step 0.7 map as JSON>'] <target from Step 0.1>
+python3 scripts/plan.py [--gate] [--paths a,b] [--exclude x,y] [--codegraph '<Step 0.7 map as JSON>'] <target from Step 0.1>
 ```
 
 Call it once, after the scope prompts. Exit 2 names what is wrong with the arguments, the config or the tree (a `--paths` prefix or path that matches nothing, a target made only of conflicted files): correct it, or report it and stop. It never means that there is nothing to review. Keep the JSON it prints; every later phase uses it:
@@ -396,7 +397,7 @@ Do the work yourself; do NOT spawn sub-agents.
 - `agents/09-api-contract.md` — API & Contract (conditional)
 - `agents/10-a11y-i18n.md` — A11y & i18n (conditional)
 
-**Spawn contract — every spawn names its model, its effort and its type.** Spawn each agent as a **fresh** subagent (`subagent_type: general-purpose`; never a context-inheriting type such as `fork` — the prompt file must be the agent's ONLY framing) and pass an **explicit `model` and an explicit `effort`**, copied from the slot. An omitted `model` silently inherits the parent session's tier; an omitted `effort` is not "inherit this skill's `effort: high`" — that frontmatter binds only the turn the skill was invoked in, and a later spawn runs at the session's effort (`medium` by default). The values come from the persona's frontmatter `model:` and `effort:`, with `agentEffort` overrides applied; an agent whose persona declares no `model` (e.g. one added via `extraAgents`) spawns at `sonnet`. No `effort:` (an `extraAgents` persona) → `high`. Verifiers and Step 2.5b-vote passes take `verifierModel` and `verifierEffort`. **The same contract binds every Phase 4 spawn** — Deep-dive at `opus` / `xhigh` unless `agentEffort.deep-dive` overrides it, Ask-a-question at `sonnet` / `medium`, the test generator at `sonnet` / `high`, named at each spawn site in `references/phase-4-menu.md`. Rationale per axis in `references/phase-2-agents.md` → **Model per axis** and **Effort per axis**.
+**Spawn contract — every spawn names its model, its effort and its type.** Spawn each agent as a **fresh** subagent (`subagent_type: review-all:reviewer`, or `general-purpose` when your Agent tool does not list that type, as after `make install`; never a context-inheriting type such as `fork` — the prompt file must be the agent's ONLY framing) and pass an **explicit `model` and an explicit `effort`**, copied from the slot. An omitted `model` silently inherits the parent session's tier; an omitted `effort` is not "inherit this skill's `effort: high`" — that frontmatter binds only the turn the skill was invoked in, and a later spawn runs at the session's effort (`medium` by default). The values come from the persona's frontmatter `model:` and `effort:`, with `agentEffort` overrides applied; an agent whose persona declares no `model` (e.g. one added via `extraAgents`) spawns at `sonnet`. No `effort:` (an `extraAgents` persona) → `high`. Verifiers and Step 2.5b-vote passes take `verifierModel` and `verifierEffort`. **The same contract binds every Phase 4 spawn** — Deep-dive at `opus` / `xhigh` unless `agentEffort.deep-dive` overrides it, Ask-a-question at `sonnet` / `medium`, the test generator at `sonnet` / `high`, named at each spawn site in `references/phase-4-menu.md`. Rationale per axis in `references/phase-2-agents.md` → **Model per axis** and **Effort per axis**.
 
 **Checkpoint resume — never re-run an axis that already finished.** A slot with `status: resumed` already holds the findings of an interrupted run: do **NOT** spawn it. The run key covers HEAD, the exact diff bytes of the resolved, FILTERED diff, the agent personas + `SKILL.md` + rule packs, and `REVIEW.md`/`.claude/review-all.json` — change any of them and nothing resumes. An agent that timed out, errored, returned malformed output or never submitted has stored nothing, so its slot runs again; an empty findings array is a legitimate result and resumes like any other. To force a full re-run, delete `runDir` before planning.
 
@@ -433,7 +434,7 @@ Rules behind each step (dedup, suppression, votes, thresholds, lifecycle) live i
    Exit 4 → `verifierVotes` asks for more votes (Step 2.5b-vote): spawn the `batches` it printed, then call `close` again.
 
 **Spawn contract — state the model here, at the spawn site.** Every verifier spawns
-`subagent_type: general-purpose` with an explicit `model` read from the `verifierModel` config key
+`subagent_type: review-all:reviewer` (or `general-purpose`, as in Phase 2) with an explicit `model` read from the `verifierModel` config key
 (**default `haiku`**) and an explicit `effort` read from `verifierEffort` (**default `high`**) — both
 already in the batch entry. The same tier and effort bind the Step 2.5b-vote passes. Verification is a
 constrained re-read against a JSON schema, not open-ended reasoning: haiku is the right tool, and

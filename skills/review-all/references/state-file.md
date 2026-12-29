@@ -97,7 +97,7 @@ Absence proves something only when the run looked. An unseen `open` entry is cou
 
 - **its file was reviewed** in this run, not excluded, outside the diff or outside `--paths`;
 - **its `last_seen_sha` is an ancestor of the reviewed HEAD** — an entry from another branch says nothing about this one, and the reverse;
-- **the run was complete** — a partial run marks nothing `fixed` or `stale`;
+- **the run was complete** — a partial run marks nothing `fixed` or `stale`, and neither does a gate limited by `gateAgents`: an entry does not say which axis raised it;
 - **the file was not edited since the review started**, so that a fix applied from the menu is not recorded against the commit that was reviewed.
 
 When the reviewed commit is not in the clone (a PR diff read from the host), there is no code to hash: state is neither read nor written, `mark --status` refuses, and only `history.jsonl` gets its lines.

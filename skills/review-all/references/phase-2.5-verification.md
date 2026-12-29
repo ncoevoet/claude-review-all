@@ -68,7 +68,7 @@ Findings tagged `confidence: VERIFIED` from Phase 1 gates skip verification enti
 
 `close` appends each kept/appendix finding to `historyFile` (default `.claude/review-all/history.jsonl`):
 ```json
-{"timestamp": "<iso>", "target": "<resolved>", "head": "<sha>", "root_cause_key": "...", "severity": "...", "file_line": "...", "score": 90}
+{"timestamp": "<iso>", "target": "<resolved>", "head": "<sha>", "scope": "full", "root_cause_key": "...", "severity": "...", "file_line": "...", "score": 90}
 ```
 A `root_cause_key` seen at 3 or more distinct HEADs is marked `recurring` and its severity escalated by one tier (DEBT → IMPORTANT, etc.). Reviewing the same commit again, or looping the gate on it, does not count. The gate and the exports use `verified_severity`, before that escalation.
 

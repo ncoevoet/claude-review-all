@@ -470,6 +470,131 @@ class TestHistoryAndFollowUp(RunCase):
         self.assertEqual(report["stateRoot"], self.repo)
         self.assertTrue(report["runDir"].startswith(linked + os.sep))
 
+    def test_linked_worktree_takes_the_untracked_config_and_review_md_of_the_main_checkout(self):
+        self.commit({"apps/web/a.py": SOURCE})
+        linked = os.path.join(self.tmp, "linked")
+        self.git("worktree", "add", "-q", linked)
+        self.write("apps/web/a.py", edited(), root=linked)
+        self.write("REVIEW.md", "main rules\n")
+        self.config(skipAgents=["01-standards"])
+        start = os.path.join(linked, "apps", "web")
+        report = self.plan("--", "HEAD", cwd=start)
+        self.assertEqual(report["config"], os.path.join(self.repo, ".claude/review-all.json"))
+        self.assertEqual(report["reviewMd"]["path"], os.path.join(self.repo, "REVIEW.md"))
+        self.assertIn({"axis": "01-standards", "reason": "skipAgents"}, report["skippedAxes"])
+        self.assertIn(os.path.join(self.repo, "REVIEW.md"), self.plan_file(report, "spawn/02-bugs-security.md"))
+        # the nearest folder of the main checkout wins over its root, and the worktree's own files over both
+        self.write("apps/web/.claude/review-all.json", json.dumps({"skipAgents": ["07-performance"]}))
+        report = self.plan("--", "HEAD", cwd=start)
+        self.assertEqual(report["config"], os.path.join(self.repo, "apps/web/.claude/review-all.json"))
+        self.write(".claude/review-all.json", "{}", root=linked)
+        self.write("REVIEW.md", "own rules\n", root=linked)
+        report = self.plan("--", "HEAD", cwd=start)
+        self.assertEqual(report["config"], os.path.join(linked, ".claude/review-all.json"))
+        self.assertEqual(report["reviewMd"]["path"], os.path.join(linked, "REVIEW.md"))
+
+    def test_linked_worktree_ignores_the_tracked_files_of_the_main_checkout(self):
+        self.commit({"src/a.py": SOURCE})
+        linked = os.path.join(self.tmp, "linked")
+        self.git("worktree", "add", "-q", linked)
+        self.write("src/a.py", edited(), root=linked)
+        self.commit({"REVIEW.md": "rules of the other branch\n", ".claude/review-all.json": '{"skipAgents": ["02-bugs-security"]}'})
+        report = self.plan("--", "HEAD", cwd=linked)
+        self.assertEqual((report["config"], report["reviewMd"]), (None, None))
+        self.assertIn("02-bugs-security", [slot["slot"] for slot in report["slots"]])
+
+    def test_no_config_and_no_review_md_anywhere(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", edited())
+        report = self.plan("--", "HEAD")
+        self.assertEqual((report["config"], report["reviewMd"]), (None, None))
+
+    def test_prompts_name_the_claude_md_files_that_govern_the_slice(self):
+        self.commit({"src/app/a.py": SOURCE, "CLAUDE.md": "root\n", "src/CLAUDE.md": "src\n", "lib/CLAUDE.md": "lib\n",
+                     "src/.claude/CLAUDE.md": "more\n", "src/.claude/rules/web/r.md": "rule\n"})
+        self.write("src/CLAUDE.local.md", "mine\n")
+        self.write("src/app/a.py", edited())
+        report, _ = self.review(a02=[finding(path="src/app/a.py")])
+        for prompt in ("spawn/02-bugs-security.md", "spawn/verify-02-bugs-security.md"):
+            with self.subTest(prompt):
+                text = self.plan_file(report, prompt)
+                self.assertIn("".join(f"- {self.repo}/{name}\n" for name in (
+                    "CLAUDE.md", "src/CLAUDE.md", "src/.claude/CLAUDE.md", "src/CLAUDE.local.md",
+                    "src/.claude/rules/web/r.md")), text)
+                self.assertNotIn("lib/CLAUDE.md", text)
+
+    def gate_axes(self, *args, **config):
+        self.config(**config)
+        report = self.plan("--gate", *args, "--", "HEAD")
+        return report, [slot["slot"] for slot in report["slots"]]
+
+    def test_gate_runs_the_axes_of_gate_agents_only(self):
+        self.commit({"src/a.py": SOURCE, "tests/test_a.py": SOURCE})
+        self.write("src/a.py", edited())
+        chosen = ["02-bugs-security", "08-test-quality"]
+        report, axes = self.gate_axes(gateAgents=chosen)
+        self.assertEqual((axes, report["axisScope"]), (["02-bugs-security"], "gate"))
+        self.assertIn({"axis": "01-standards", "reason": "gateAgents"}, report["skippedAxes"])
+        self.assertIn({"axis": "08-test-quality", "reason": "no test files or added code files"}, report["skippedAxes"])
+        full = self.plan("--", "HEAD")  # what `gate --full` and a normal review call
+        self.assertEqual(full["axisScope"], "full")
+        self.assertGreater(len(full["slots"]), len(axes))
+        self.write("tests/test_a.py", edited())
+        self.assertEqual(self.gate_axes(gateAgents=chosen)[1], chosen)
+        self.assertEqual(self.gate_axes(gateAgents=chosen, skipAgents=["08-test-quality"])[1], chosen[:1])
+
+    def test_gate_without_a_usable_axis_runs_all_of_them(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", edited())
+        everything = [slot["slot"] for slot in self.plan("--", "HEAD")["slots"]]
+        # an axis without a persona file is no axis to run: counting it would leave a gate that reads nothing
+        for chosen, warned in (([], False), (["10-a11y-i18n"], True), (["11-custom"], True)):
+            with self.subTest(chosen):
+                report, axes = self.gate_axes(gateAgents=chosen, extraAgents=["11-custom"])
+                self.assertEqual((axes, report["axisScope"]), (everything, "full"))
+                self.assertEqual(any("gateAgents" in warning for warning in report["warnings"]), warned)
+
+    def test_an_unknown_gate_axis_is_an_error(self):
+        self.commit({"src/a.py": SOURCE})
+        self.write("src/a.py", edited())
+        for name in ("06-security", 1, None, ["02-bugs-security"]):
+            with self.subTest(name):
+                self.config(gateAgents=["02-bugs-security", name])
+                proc = self.plan_raw("--gate", "--", "HEAD")
+                self.assertEqual((proc.returncode, proc.stdout), (2, ""))
+                self.assertIn(f"gateAgents: no such axis: {name}", proc.stderr)
+                self.assertEqual(self.plan("--", "HEAD")["axisScope"], "full")
+
+    def test_a_follow_up_never_widens_the_verdict_of_a_limited_gate(self):
+        self.commit({"src/auth.py": SOURCE, "src/a.py": SOURCE})
+        self.write("src/auth.py", edited())
+        chosen = ["06-security-deep-dive"]
+        self.config(gateAgents=chosen)
+        first, _ = self.review("--gate", "--", "HEAD", a06=[finding(path="src/auth.py")])
+        self.assertEqual([self.gate(first["runDir"])[key] for key in ("scope", "axes")], ["gate", chosen])
+        self.write("src/a.py", edited())  # no file for the chosen axis: all of them read the fix, and only the fix
+        for config in (chosen, []):
+            with self.subTest(config):
+                self.config(gateAgents=config)
+                follow, _ = self.review("--follow-up", first["runDir"])
+                self.assertGreater(len(follow["slots"]), 1)
+                self.assertEqual([self.gate(follow["runDir"])[key] for key in ("scope", "axes")], ["gate", chosen])
+
+    def test_follow_up_keeps_the_axes_of_the_run_it_follows(self):
+        self.commit({"src/a.py": SOURCE})
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit({"src/a.py": edited()})
+        self.config(gateAgents=["02-bugs-security"])
+        for flags, scope in ((["--gate"], "gate"), ([], "full")):
+            with self.subTest(scope):
+                self.write("src/a.py", edited())
+                first, _ = self.review(*flags, "--", "main...HEAD", a02=[finding()])
+                self.assertEqual(self.gate(first["runDir"])["scope"], scope)
+                self.write("src/a.py", edited().replace("line 11\n", f"fixed {scope}\n"))
+                follow = self.plan(*(["--gate"] if scope == "full" else []), "--follow-up", first["runDir"])
+                self.assertEqual(follow["axisScope"], scope)
+                self.assertEqual(len(follow["slots"]) == 1, scope == "gate")
+
     def test_follow_up_sees_an_uncommitted_fix_on_a_clean_branch(self):
         self.commit({"src/a.py": SOURCE, "src/b.py": SOURCE})
         self.git("checkout", "-q", "-b", "topic")

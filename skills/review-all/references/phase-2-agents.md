@@ -73,7 +73,7 @@ Each agent returns findings with `root_cause_key` (used for cross-agent dedup).
 
 ## Model per axis
 
-**Every spawn passes an explicit `model`, and a `subagent_type` of `general-purpose`.** Omitting `model` is not "use the default" — it silently inherits the parent session's tier, so a review started on an expensive model runs all ten axes there, including the ones that gain nothing from it. The column above is the source of truth for the orchestrator; the same value is declared in each persona's frontmatter `model:` field so the tier travels with the persona it describes. **An agent whose persona declares no `model` — anything added via `extraAgents` — spawns at `sonnet`.**
+**Every spawn passes an explicit `model`, and a `subagent_type` of `review-all:reviewer`** (`general-purpose` when the Agent tool does not list it: `make install` copies the skill without the plugin's agents). That type starts without the user's `CLAUDE.md`, the skill list and the editing tools, which no axis uses and every spawn would pay for; the prompt lists the `CLAUDE.md` files that govern the slice instead. Omitting `model` is not "use the default" — it silently inherits the parent session's tier, so a review started on an expensive model runs all ten axes there, including the ones that gain nothing from it. The column above is the source of truth for the orchestrator; the same value is declared in each persona's frontmatter `model:` field so the tier travels with the persona it describes. **An agent whose persona declares no `model` — anything added via `extraAgents` — spawns at `sonnet`.**
 
 The split is by **what the axis has to prove**, not by how important it feels:
 

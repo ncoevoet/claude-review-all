@@ -134,6 +134,17 @@ class TestGateVerdict(unittest.TestCase):
                 p = run(None, ["--run-dir", d], raw="")
                 self.assertEqual((p.returncode, p.stdout), (2, ""))
 
+    def test_the_verdict_says_which_axes_ran(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, content in (("plan.json", {"axisScope": "gate", "axes": ["02-bugs-security"]}),
+                                  ("export.json", []), ("result.json", {"head": "abc"})):
+                with open(os.path.join(d, name), "w") as fh:
+                    json.dump(content, fh)
+            out = json.loads(run(None, ["--run-dir", d], raw="").stdout)
+        self.assertEqual((out["scope"], out["axes"]), ("gate", ["02-bugs-security"]))
+        out = json.loads(run([]).stdout)
+        self.assertEqual((out["scope"], out["axes"]), (None, []))
+
     def test_malformed_input_exits_2(self):
         p = run(None, ["--severity", "critical"], raw="not json")
         self.assertEqual(p.returncode, 2)

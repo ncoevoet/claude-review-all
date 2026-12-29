@@ -448,6 +448,26 @@ class TestLifecycle(ReviewCase):
         self.review()
         self.assertEqual((self.entry()["status"], self.entry()["fix_commit_sha"]), ("fixed", self.base))
 
+    def test_a_gate_with_some_of_the_axes_closes_nothing(self):
+        self.seed()  # its code is gone from the tree
+        self.seed("k:src/b.py:s", file_line="src/b.py:10", code_hash=self.hash_at("src/b.py", 10))
+        self.write("src/a.py", edited(10, 11))
+        self.config(gateAgents=["02-bugs-security"])
+        for _ in range(3):
+            self.review("--gate", "--", "HEAD")
+        self.assertEqual((self.entry()["status"], self.entry()["miss_count"]), ("open", 0))
+        self.assertEqual(self.entry("k:src/b.py:s")["status"], "open")
+        self.review()
+        self.assertEqual((self.entry()["status"], self.entry("k:src/b.py:s")["miss_count"]), ("fixed", 1))
+
+    def test_the_history_says_which_runs_were_limited(self):
+        self.config(gateAgents=["02-bugs-security"])
+        self.write("src/a.py", edited(10, 11))
+        for flags, scope in ((["--gate"], "gate"), ([], "full")):
+            self.review(*flags, "--", "HEAD", a02=[finding()])
+            history = finalize.read_history(os.path.join(self.repo, ".claude/review-all/history.jsonl"))
+            self.assertEqual(history[-1]["scope"], scope)
+
     def test_an_entry_without_a_hash_is_never_called_fixed(self):
         self.seed(code_hash=None)
         self.review()

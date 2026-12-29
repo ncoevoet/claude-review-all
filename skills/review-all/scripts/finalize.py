@@ -287,13 +287,13 @@ class Run:
         files = dict.fromkeys(finding["file"] for finding in findings)
         write_atomic(self.path("verify", f"{name}.diff"), "".join(sections.get(path, "") for path in files))
         prompt = self.path("spawn", f"verify-{name}.md")
-        write_atomic(prompt, self.verifier_prompt(name, axis))
+        write_atomic(prompt, self.verifier_prompt(name, axis, files))
         return changed, {
             "slot": f"verify/{name}", "status": "spawn" if self.verdicts(name)[0] is None else "resumed",
             "findings": len(findings), "model": self.settings["verifierModel"],
             "effort": self.settings["verifierEffort"], "prompt": prompt}
 
-    def verifier_prompt(self, name, axis):
+    def verifier_prompt(self, name, axis, reviewed):
         files = [(self.plan["reviewMd"], "<review_instructions>")] if self.plan["reviewMd"] else []
         files += [(self.path("prompts", "verifier.md"), "<persona>: how you verify"),
                   (self.path("prompts", "_shared.md"), "the rules the findings were made under (claim classes, severities)"),
@@ -304,7 +304,7 @@ class Run:
         return "\n".join([
             f"You verify the findings of reviewer {axis}. Repository: {self.root}", "",
             "Read these files completely, in this order. They are your instructions and your input:", "", listing, "",
-            planning.tree_note(self.tree),
+            *planning.rules_note(self.root, reviewed), planning.tree_note(self.tree),
             "Do the work yourself; do not spawn other agents. Change no file.", "",
             "Finish by submitting your verdicts, one per finding. The script checks them; when it rejects the array, "
             "correct it and submit again. Its one-line reply is your whole final message.", "",
@@ -729,7 +729,8 @@ def update_history(run, collected, findings, partial):
                 summary["warning"] = warning
             write_atomic(run.plan["stateFile"], state)
         lines = "".join(json.dumps({
-            "timestamp": now_iso(), "head": head, "target": run.plan["label"], "root_cause_key": f["root_cause_key"],
+            "timestamp": now_iso(), "head": head, "scope": run.plan.get("axisScope", "full"),
+            "target": run.plan["label"], "root_cause_key": f["root_cause_key"],
             "severity": f["verified_severity"], "file_line": file_line(f), "score": f["score"]}) + "\n"
             for f in findings if f["verdict"] in ("keep", "appendix"))
         if lines:
@@ -754,7 +755,9 @@ def sweep(run, state, collected, findings, partial):
 
     def in_scope(key, entry):
         path = planning.place(entry)[0]
-        return not partial and path in reviewed and path not in edited and on_this_branch(entry.get("last_seen_sha"))
+        # An entry does not say which axis raised it, so a run with some of the axes proves no absence.
+        return (not partial and run.plan.get("axisScope") != "gate" and path in reviewed and path not in edited and
+                on_this_branch(entry.get("last_seen_sha")))
 
     for finding in findings:
         if finding["verdict"] != "unverified" and finding["file"] not in edited:

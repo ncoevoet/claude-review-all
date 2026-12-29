@@ -11,7 +11,7 @@ Usage:
   plan.py [options] --follow-up RUN_DIR         what changed in the working tree since that run
 
 Options: --repo DIR, --paths a,b and --exclude x,y (repo-relative prefixes), --untracked (new files
-too), --codegraph JSON ({"callers": "<tool name>", …}).
+too), --gate (only the axes of the `gateAgents` key), --codegraph JSON ({"callers": "<tool name>", …}).
 
 Creates <checkpointDir>/<runKey[:16]>/ with
   plan.json    what finalize.py needs later        files.txt    status, path, workspace of every file
@@ -28,6 +28,7 @@ stdout: one JSON object. Exit 0 (an empty target included, `runDir` null), 2 on 
 
 import argparse
 import contextlib
+import glob
 import json
 import os
 import re
@@ -52,7 +53,7 @@ OUTPUT_DIR = ".claude/review-all"
 REVIEW_MD = "REVIEW.md"
 GATES_SLOT = "gates"
 DEFAULTS = {
-    "extraAgents": [], "skipAgents": [], "extraFileClasses": {}, "agentEffort": {},
+    "extraAgents": [], "skipAgents": [], "gateAgents": [], "extraFileClasses": {}, "agentEffort": {},
     "outputDir": ".claude/reports",
     "snoozeFile": f"{OUTPUT_DIR}/snooze.json",
     "historyFile": f"{OUTPUT_DIR}/history.jsonl",
@@ -88,16 +89,29 @@ class PlanError(Exception):
 
 # --- configuration -----------------------------------------------------------------------------
 
-def find_config(start, root):
-    """Nearest .claude/review-all.json from the invocation directory up to the repository root."""
-    current = start
-    while True:
-        path = os.path.join(current, CONFIG_FILE)
-        if os.path.isfile(path):
-            return path
-        if current == root or os.path.dirname(current) == current:
-            return None
-        current = os.path.dirname(current)
+def usable(path, top, root):
+    """True when a run in `root` may read `path`, a file of the checkout `top`.
+
+    A linked worktree takes from the main checkout the files that git does not copy, the untracked ones: a
+    tracked one belongs to the branch checked out there.
+    """
+    if not os.path.isfile(path):
+        return False
+    return top == root or git(["ls-files", "--error-unmatch", "--", path], top, check=False) is None
+
+
+def find_config(start, root, main):
+    """Nearest .claude/review-all.json from the invocation directory up to the repository root, else of `main`."""
+    for top in dict.fromkeys((root, main)):
+        current = os.path.normpath(os.path.join(top, os.path.relpath(start, root)))
+        while True:
+            path = os.path.join(current, CONFIG_FILE)
+            if usable(path, top, root):
+                return path
+            if current == top or os.path.dirname(current) == current:
+                break
+            current = os.path.dirname(current)
+    return None
 
 
 def load_settings(path):
@@ -457,6 +471,21 @@ def put_command(run_dir, slot):
     return f"python3 {shlex.quote(SCRIPTS_DIR + '/finalize.py')} put --run-dir {shlex.quote(run_dir)} --slot {slot} <<'JSON'"
 
 
+def rules_note(root, files):
+    """Prompt lines naming the project rules that govern `files`: a reviewer does not get them by itself."""
+    folders = {""}
+    for path in files:
+        while path := os.path.dirname(path):
+            folders.add(path)
+    listing = []
+    for folder in (os.path.join(root, folder) for folder in sorted(folders)):
+        named = (os.path.join(folder, name) for name in ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"))
+        rules = sorted(glob.glob(os.path.join(glob.escape(folder), ".claude", "rules", "**", "*.md"), recursive=True))
+        listing += [f"- {path}" for path in (*filter(os.path.isfile, named), *rules)]
+    return ["Project rules for these files. Read the ones you need before you judge a convention or a contract:", "",
+            *listing, ""] if listing else []
+
+
 def axis_prompt(run_dir, root, tree, slot, review_md, packs, dismissed):
     """The whole prompt of one agent: which files to read, in the canonical block order, then `put`."""
     axis = slot["axis"]
@@ -474,7 +503,7 @@ def axis_prompt(run_dir, root, tree, slot, review_md, packs, dismissed):
     listing = "\n".join(f"{n}. {path} — {what}" for n, (path, what) in enumerate(blocks, 1))
     lines = [f"You are reviewer {axis} of a code review. Repository: {root}", "",
              "Read these files completely, in this order. They are your instructions and your input:", "",
-             listing, ""]
+             listing, "", *rules_note(root, slot["files"])]
     if slot["chunk"]:
         lines.append(f"This is chunk {slot['chunk']}: review only the files in this diff and do NOT speculate "
                      "about the omitted ones.")
@@ -643,7 +672,7 @@ def build(args, diff_args):
     history_root = state_root(root)
     warnings = []
 
-    config_path = find_config(start, root)
+    config_path = find_config(start, root, history_root)
     settings = load_settings(config_path)
     checked(settings, "verifierModel", MODELS, warnings)
     checked(settings, "verifierEffort", EFFORTS, warnings)
@@ -705,8 +734,8 @@ def build(args, diff_args):
             else "nothing to review: the target has no changed file")
         return report
 
-    review_md = os.path.join(root, REVIEW_MD)
-    review_md = review_md if os.path.isfile(review_md) else None
+    review_md = next((os.path.join(top, REVIEW_MD) for top in (root, history_root)
+                      if usable(os.path.join(top, REVIEW_MD), top, root)), None)
     diff_bytes = "".join(sections[path] for path in paths).encode("utf-8", "surrogateescape")
     key = run_key(SKILL_ROOT, target["head"] or "unborn", diff_bytes,
                   [(REVIEW_MD, review_md), (CONFIG_FILE, config_path)], previous["key"] if previous else None)
@@ -731,17 +760,23 @@ def build(args, diff_args):
 
     slots, skipped, personas = [], [], {}
     agents = spawning.build_agents(reviewable, settings["extraAgents"], settings["skipAgents"])
+    for axis, decision in agents.items():
+        if decision["spawn"] and not os.path.isfile(os.path.join(SKILL_ROOT, "agents", f"{axis}.md")):
+            warnings.append(f"extraAgents: no persona agents/{axis}.md")
+            agents[axis] = {"spawn": False, "reason": "no persona file"}
+    # A follow-up looks at the fixes with the axes that asked for them. It reads the fixes only, so whatever
+    # runs on them, the scope and the axes on record stay those of the run it follows.
+    axis_scope = previous.get("axisScope", "full") if previous else "gate" if args.gate else "full"
+    if axis_scope == "gate":
+        agents, narrowed = gate_axes(agents, settings["gateAgents"], warnings)
+        axis_scope = "gate" if previous else narrowed
     pack_rules = [(pattern, selection.compile_glob(pattern), pack) for pattern, pack in rules["rule_packs"].items()]
     packs = spawning.group_by_pack(reviewable, pack_rules) if settings["languageRules"] else {}
     for axis, decision in sorted(agents.items()):
-        persona = os.path.join(SKILL_ROOT, "agents", f"{axis}.md")
-        if decision["spawn"] and not os.path.isfile(persona):
-            warnings.append(f"extraAgents: no persona agents/{axis}.md")
-            decision = {"spawn": False, "reason": "no persona file"}
         if not decision["spawn"]:
             skipped.append({"axis": axis, "reason": decision["reason"]})
             continue
-        fields, personas[axis] = frontmatter(persona)
+        fields, personas[axis] = frontmatter(os.path.join(SKILL_ROOT, "agents", f"{axis}.md"))
         effort = fields.get("effort", DEFAULT_AXIS_EFFORT)
         override = settings["agentEffort"].get(axis)
         if override in EFFORTS:
@@ -794,11 +829,13 @@ def build(args, diff_args):
         "paths": exempt, "reviewed": sorted({*paths, *(previous["reviewed"] if previous else ())}),
         "unmerged": unmerged, "notReviewed": sorted({*changed, *unmerged} - set(paths)),
         "verifierVersion": verifier_version, "reviewMd": review_md, "slots": slots, "skippedAxes": skipped,
+        "axisScope": axis_scope,
+        "axes": previous.get("axes", []) if previous else sorted({slot["axis"] for slot in slots}),
         "contentHashes": content_hashes(root, target["tree"], paths),
         "snapshot": snapshot(root, unreviewed(own)),
     })
     report |= {
-        "runDir": run_dir, "stateRoot": history_root,
+        "runDir": run_dir, "stateRoot": history_root, "config": config_path, "axisScope": axis_scope,
         "previousRun": previous["runDir"] if previous else None,
         "reviewMd": review_md_facts(review_md, records), "dismissed": len(digest),
         "workspaces": [{**entry, "files": len(entry["files"])} for entry in groups["workspaces"]],
@@ -808,6 +845,21 @@ def build(args, diff_args):
         "skippedAxes": skipped,
     }
     return report
+
+
+def gate_axes(agents, wanted, warnings):
+    """(spawn decisions limited to the axes of `gateAgents`, scope): all axes when the key would leave none."""
+    if not wanted:
+        return agents, "full"
+    unknown = [str(axis) for axis in wanted if not isinstance(axis, str) or axis not in agents]
+    if unknown:  # a gate that quietly drops an axis passes on what nobody read
+        raise PlanError(f"gateAgents: no such axis: {', '.join(unknown)}")
+    spawning_axes = {axis for axis, decision in agents.items() if decision["spawn"]}
+    if spawning_axes and not spawning_axes & set(wanted):
+        warnings.append("gateAgents: none of its axes has a file to review here; all axes run")
+        return agents, "full"
+    skip = {"spawn": False, "files": [], "reason": "gateAgents"}
+    return {axis: skip if axis in spawning_axes - set(wanted) else decision for axis, decision in agents.items()}, "gate"
 
 
 def content_hashes(root, tree, paths):
@@ -841,6 +893,7 @@ def main(argv):
     parser.add_argument("--paths", default="", help="only files below these prefixes (comma-separated)")
     parser.add_argument("--exclude", default="", help="no files below these prefixes (comma-separated)")
     parser.add_argument("--untracked", action="store_true", help="review new, untracked files too")
+    parser.add_argument("--gate", action="store_true", help="only the axes of `gateAgents`, when the config names some")
     parser.add_argument("--codegraph", default="", help="JSON object: capability → MCP tool name")
     parser.add_argument("--diff-file", help="read the diff from this file, - for stdin")
     parser.add_argument("--tree", help="with --diff-file: commit holding the reviewed content")
